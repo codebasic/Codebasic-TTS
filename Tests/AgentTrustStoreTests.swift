@@ -168,6 +168,16 @@ import Foundation
         rows.adoptDisk()
         precondition(rows.clients.map(\.receiptEnabled) == [false] && !rows.hasUnsavedDenials)
         precondition(AgentTrustStore(url: rowURL).clients.map(\.receiptEnabled) == [false])
+        // The same off clicked right after the file vanished is kept too, and
+        // nothing is written in its place.
+        let rowApp2 = try rows.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "B", host: hostB)
+        let withRow2 = try Data(contentsOf: rowURL)
+        precondition(unlink(rowURL.path) == 0)
+        rows.adoptDisk()
+        precondition(!rows.setReceiptEnabled(false, for: rowApp2.id) && rows.hasUnsavedDenials && access(rowURL.path, F_OK) != 0)
+        try AgentTrustStore.writePrivately(withRow2, rowURL)
+        rows.adoptDisk()
+        precondition(rows.clients.first { $0.id == rowApp2.id }?.receiptEnabled == false && !rows.hasUnsavedDenials)
 
         // A denial that could not be saved is applied again on top of the file:
         // with a full revoked list, it is the disk's oldest entry that goes.

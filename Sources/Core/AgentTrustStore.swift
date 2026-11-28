@@ -262,8 +262,11 @@ final class AgentTrustStore {
     @discardableResult
     func setReceiptEnabled(_ enabled: Bool, for id: UUID) -> Bool {
         guard let index = file.clients.firstIndex(where: { $0.id == id }) else {
+            // The row is not loaded right now (the file vanished or cannot be
+            // read): nothing is written, and the off applies when the row is back.
             guard !enabled, closedByDisk else { return false }
-            return commitDenial(file, .appReceiptOff(id))
+            if !pending.contains(.appReceiptOff(id)) { pending.append(.appReceiptOff(id)) }
+            return false
         }
         guard file.clients[index].receiptEnabled != enabled || !pending.isEmpty else { return true }
         var next = file
@@ -362,6 +365,8 @@ final class AgentTrustStore {
             diskStamp = stamp
             needsAdopt = false
             pending.removeAll { Self.holds(next, $0) }
+            // A denial the written file does not record is not saved.
+            if let denial, !Self.holds(next, denial) { return false }
         } else {
             needsAdopt = true
             // A denial counts as saved only once the file is seen to hold it.
