@@ -119,6 +119,7 @@ final class AgentTrustStore {
             file = loaded
             onDisk = loaded
             lastGood = loaded
+            savedRevoked = Set(loaded.revoked)
             loadedExisting = true
             diskStamp = stamp
         case .missing:
@@ -174,6 +175,7 @@ final class AgentTrustStore {
         diskStamp = stamp
         onDisk = loaded
         lastGood = loaded
+        savedRevoked.formUnion(loaded.revoked)
         needsAdopt = false
         // Revocations are never undone (a revoked key cannot be approved again),
         // so every revocation this run knows is kept, also over a restored older
@@ -222,13 +224,14 @@ final class AgentTrustStore {
     /// `flagReserveBytes`. A saved revocation is never pushed out by this app's
     /// own writes:
     /// - every revocation that removes a row of the last intact file;
-    /// - that file's own revocations (newest first, up to the limit, which they
-    ///   only miss if that file came from elsewhere already at the limit);
+    /// - that file's own revocations, then those this run saw saved in an earlier
+    ///   file (a restored copy may predate them), newest first, up to the limit:
+    ///   they only miss it if a file came from elsewhere already near the limit;
     /// - revocations the user asked for that are not saved yet, then any others,
     ///   newest first, up to the limit less `flagReserveBytes`.
     /// What is left out stays in effect for this run. Nil only if the rows'
     /// revocations alone do not fit, which the client limit rules out.
-    private static func fitting(_ file: File, lastGood: File?, asked: Set<String>, limit: Int) -> File? {
+    private static func fitting(_ file: File, lastGood: File?, saved: Set<String>, asked: Set<String>, limit: Int) -> File? {
         let rows = Set((lastGood?.clients ?? []).map(\.keyID))
         let own = Set(lastGood?.revoked ?? [])
         let required = file.revoked.filter { rows.contains($0) }
@@ -258,10 +261,11 @@ final class AgentTrustStore {
         }
         let rest = file.revoked.filter { !rows.contains($0) }
         take(Array(rest.filter { own.contains($0) }.reversed()), cap: limit)
+        take(Array(rest.filter { !own.contains($0) && saved.contains($0) }.reversed()), cap: limit)
         let small = limit - flagReserveBytes
-        take(Array(rest.filter { !own.contains($0) && asked.contains($0) }.reversed()),
+        take(Array(rest.filter { !own.contains($0) && !saved.contains($0) && asked.contains($0) }.reversed()),
              cap: max(encodedSize(fitted), small))
-        take(Array(rest.filter { !own.contains($0) && !asked.contains($0) }.reversed()),
+        take(Array(rest.filter { !own.contains($0) && !saved.contains($0) && !asked.contains($0) }.reversed()),
              cap: max(encodedSize(fitted), small))
         return fitted
     }
@@ -495,7 +499,7 @@ final class AgentTrustStore {
                     if case .revoke(let keyID) = item { return keyID }
                     return nil
                 })
-                guard let fitted = Self.fitting(next, lastGood: lastGood, asked: asked, limit: maxFileBytes) else {
+                guard let fitted = Self.fitting(next, lastGood: lastGood, saved: savedRevoked, asked: asked, limit: maxFileBytes) else {
                     if !pending.isEmpty { needsAdopt = true }
                     return false
                 }
@@ -536,6 +540,7 @@ final class AgentTrustStore {
             diskStamp = stamp
             onDisk = disk
             lastGood = disk
+            savedRevoked.formUnion(disk.revoked)
             needsAdopt = false
             lastCommitSeen = true
             if !recreated { pending.removeAll { Self.holds(toWrite, $0) } }
@@ -550,6 +555,9 @@ final class AgentTrustStore {
     /// The last file read or written intact, kept while the file is missing or
     /// unreadable: what it held is still what the fit keeps first.
     private var lastGood: File?
+    /// Every revocation this run has seen in an intact file, also one a restored
+    /// copy dropped since: the fit keeps these before any other.
+    private var savedRevoked: Set<String> = []
 
     /// The last write was read back unchanged.
     private var lastCommitSeen = false

@@ -587,6 +587,28 @@ import Foundation
         let cycleBytes = try Data(contentsOf: cycleURL)
         precondition(cycleBytes.count <= smallLimit - AgentTrustStore.reserveBytes)
 
+        // A restored copy within 1 KiB of the limit that predates a saved
+        // revocation: the revocation is written back, since it was saved before.
+        let nearRestoreURL = directory.appendingPathComponent("restore-near.json")
+        let nearRestoring = AgentTrustStore(url: nearRestoreURL, maxFileBytes: smallLimit)
+        let savedBefore = "v" + String(repeating: "0", count: 63)
+        precondition(nearRestoring.forget(keyID: savedBefore))
+        var restoredCopy = AgentTrustStore.File()
+        restoredCopy.receiptChoice = .auto
+        var restoredIndex = 0
+        while try JSONEncoder().encode(restoredCopy).count + 67 <= smallLimit - 200 {
+            restoredCopy.revoked.append(String(format: "w%063d", restoredIndex))
+            restoredIndex += 1
+        }
+        let restoredBytes = try JSONEncoder().encode(restoredCopy)
+        precondition(restoredBytes.count > smallLimit - AgentTrustStore.flagReserveBytes)
+        try AgentTrustStore.writePrivately(restoredBytes, nearRestoreURL)
+        nearRestoring.adoptDisk()
+        precondition(!nearRestoring.hasUnsavedDenials)
+        let nearRestoredAgain = AgentTrustStore(url: nearRestoreURL, maxFileBytes: smallLimit)
+        precondition(nearRestoredAgain.lookup(keyID: savedBefore, host: hostA) == .revoked)
+        for keyID in restoredCopy.revoked { precondition(nearRestoredAgain.lookup(keyID: keyID, host: hostA) == .revoked) }
+
         // Reconnect policy shared with the helper.
         precondition(AgentReconnect.next(after: "receiving_only", attempt: 3) == .done)
         precondition(AgentReconnect.next(after: "ready", attempt: 0) == .done)
