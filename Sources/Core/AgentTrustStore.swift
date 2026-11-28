@@ -148,8 +148,9 @@ final class AgentTrustStore {
             needsAdopt = false
             // A first launch that never had a file keeps its in-memory choice.
             if knew { close(failed: false) }
-            // Unsaved denials go into a new file; if that fails too, try again later.
-            if !pending.isEmpty { _ = commit(file, byUser: false) }
+            // Nothing is written in place of a missing file (it may be restored);
+            // unsaved denials stay and apply to whatever appears there.
+            needsAdopt = !pending.isEmpty
             return
         }
         readFailed = false
@@ -211,13 +212,15 @@ final class AgentTrustStore {
         // The tab never overrides the user's off.
         if !byUser, value, receiptChoice == .off { return false }
         let choice: AgentReceiptChoice = byUser ? (value ? .auto : .off) : receiptChoice
-        // The user's later on supersedes an off that was never saved.
-        if value, byUser { pending.removeAll { $0 == .receiptOff } }
         guard file.autoReceive != value || file.receiptChoice != choice || !pending.isEmpty || readFailed else { return true }
         var next = file
         next.autoReceive = value
         next.receiptChoice = choice
-        return value ? commit(next, byUser: byUser) : commitDenial(next, .receiptOff)
+        guard value else { return commitDenial(next, .receiptOff) }
+        guard commit(next, byUser: byUser) else { return false }
+        // A saved on supersedes an off that was never saved; a failed on does not.
+        if byUser { pending.removeAll { $0 == .receiptOff } }
+        return true
     }
 
     func lookup(keyID: String, host: String) -> Lookup {
@@ -261,11 +264,13 @@ final class AgentTrustStore {
             guard !enabled, closedByDisk else { return false }
             return commitDenial(file, .appReceiptOff(id))
         }
-        if enabled { pending.removeAll { $0 == .appReceiptOff(id) } }
         guard file.clients[index].receiptEnabled != enabled || !pending.isEmpty else { return true }
         var next = file
         next.clients[index].receivesDrafts = enabled
-        return enabled ? commit(next, byUser: false) : commitDenial(next, .appReceiptOff(id))
+        guard enabled else { return commitDenial(next, .appReceiptOff(id)) }
+        guard commit(next, byUser: false) else { return false }
+        pending.removeAll { $0 == .appReceiptOff(id) }
+        return true
     }
 
     /// A reconnect that cannot be recorded is still valid for this run.
@@ -346,10 +351,19 @@ final class AgentTrustStore {
         } else {
             needsAdopt = true
             // A denial counts as saved only once the file is seen to hold it.
-            if denial != nil { return false }
+            if let denial, case .loaded(var disk, _) = Self.readDisk(url) {
+                let seen = disk
+                Self.apply(denial, to: &disk)
+                if disk != seen { return false }
+            } else if denial != nil {
+                return false
+            }
         }
         return true
     }
+
+    /// Denials made here that the file does not hold yet.
+    var hasUnsavedDenials: Bool { !pending.isEmpty }
 
     private static func readDisk(_ url: URL) -> Disk {
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)

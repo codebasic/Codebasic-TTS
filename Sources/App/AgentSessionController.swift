@@ -709,7 +709,7 @@ import Security
             return false
         }
         guard setAutoReceive(true, byUser: byUser) else { return false }
-        if byUser { status = "" }
+        if byUser, !trust.hasUnsavedDenials { status = "" }
         Log.agent.info("[AGENT-CONN] receipt choice=\(self.receiptChoice.rawValue, privacy: .public) set=on reason=\(reason, privacy: .public)")
         dropIfGone()
         for binding in bindings.values { _ = activateReceive(binding) }
@@ -808,7 +808,20 @@ import Security
     /// loses any live lease, and receipt turned off there stays off here.
     private func adoptStoreAfterTakeover() {
         let wasFailed = trust.readFailed
+        let priorKeys = Dictionary(trust.clients.map { ($0.id, $0.keyID) }, uniquingKeysWith: { first, _ in first })
         trust.adoptDisk()
+        // A remembered instruction choice belongs to the key that was approved
+        // when it was made; a removed or replaced key does not inherit it.
+        let keys = Dictionary(trust.clients.map { ($0.id, $0.keyID) }, uniquingKeysWith: { first, _ in first })
+        for chosen in Set([instructionClient, remembered?.client].compactMap { $0 })
+        where priorKeys[chosen] != nil && keys[chosen] != priorKeys[chosen] {
+            if instructionClient == chosen {
+                clearSelection(for: chosen, keepSelection: false)
+                instructionClient = nil
+            }
+            if remembered?.client == chosen { remembered = nil }
+            receiptKeys[chosen] = nil
+        }
         let wasOn = autoReceive
         trusted = trust.clients
         autoReceive = trust.autoReceive

@@ -134,11 +134,16 @@ import Foundation
         precondition(retrying.setAutoReceive(true) && retrying.autoReceive && !retrying.changedOnDisk)
         retrying.adoptDisk()
         precondition(retrying.autoReceive && AgentTrustStore(url: retryURL).autoReceive)
-        // An unsaved denial while the file is gone goes into a new file.
+        // Nothing is written in place of a missing file; an unsaved denial stays
+        // and applies to the file when it is restored.
+        let beforeGone = try Data(contentsOf: retryURL)
         spaceLeft = false
         precondition(!retrying.setAutoReceive(false))
         precondition(unlink(retryURL.path) == 0)
         spaceLeft = true
+        retrying.adoptDisk()
+        precondition(retrying.changedOnDisk && access(retryURL.path, F_OK) != 0)
+        try AgentTrustStore.writePrivately(beforeGone, retryURL)
         retrying.adoptDisk()
         precondition(!retrying.changedOnDisk && AgentTrustStore(url: retryURL).receiptChoice == .off)
 
