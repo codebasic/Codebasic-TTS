@@ -207,43 +207,49 @@ final class AgentTrustStore {
         (try? JSONEncoder().encode(file))?.count ?? Int.max
     }
 
+    /// Room kept below the limit for changes that are not revocations (one
+    /// app's receipt, the overall choice, an approval row), so saving them never
+    /// has to push a saved revocation out.
+    static let reserveBytes = 8 * 1024
+
     /// What is written when `file` would pass the limit. A denial is always
-    /// written: every revocation that removes a row of the last intact file is
-    /// kept, then that file's own revocations, newest first, then the newest
-    /// others. Only revocations of apps that have no approval row there are left
-    /// out, oldest first; memory keeps all of them for this run. Nil only if the
-    /// rows' revocations alone do not fit, which the client limit rules out.
+    /// written and a saved revocation is never pushed out by this app's own
+    /// writes:
+    /// - every revocation that removes a row of the last intact file;
+    /// - that file's own revocations (newest first, up to the limit, which they
+    ///   only miss if that file came from elsewhere already at the limit);
+    /// - other revocations, newest first, only up to the limit less the reserve.
+    /// What is left out stays in effect for this run. Nil only if the rows'
+    /// revocations alone do not fit, which the client limit rules out.
     private static func fitting(_ file: File, lastGood: File?, limit: Int) -> File? {
         let rows = Set((lastGood?.clients ?? []).map(\.keyID))
         let own = Set(lastGood?.revoked ?? [])
         let required = file.revoked.filter { rows.contains($0) }
-        let fromFile = file.revoked.filter { own.contains($0) && !rows.contains($0) }.reversed()
-        let others = file.revoked.filter { !own.contains($0) && !rows.contains($0) }.reversed()
-        // Highest priority first.
-        var optional = Array(fromFile) + Array(others)
         var fitted = file
-        func build() -> [String] {
-            let kept = Set(required).union(optional)
-            return file.revoked.filter { kept.contains($0) }
-        }
         fitted.revoked = required
         guard encodedSize(fitted) <= limit else { return nil }
-        // Each entry adds its quoted bytes and a comma; take what that estimate
-        // allows, then drop the lowest priority until the exact size fits.
-        var budget = limit - encodedSize(fitted)
-        var count = 0
-        for keyID in optional {
-            let cost = keyID.utf8.count + 3
-            guard cost <= budget else { break }
-            budget -= cost
-            count += 1
-        }
-        optional = Array(optional.prefix(count))
-        fitted.revoked = build()
-        while encodedSize(fitted) > limit, !optional.isEmpty {
-            optional.removeLast()
+        var kept = Set(required)
+        func build() -> [String] { file.revoked.filter { kept.contains($0) } }
+        // Takes entries in order while the exact size stays within `cap`.
+        func take(_ entries: [String], cap: Int) {
+            var size = encodedSize(fitted)
+            for keyID in entries {
+                // Each entry adds its quoted bytes and a comma.
+                let cost = keyID.utf8.count + 3
+                guard size + cost <= cap else { break }
+                size += cost
+                kept.insert(keyID)
+            }
             fitted.revoked = build()
+            var taken = entries.filter { kept.contains($0) }
+            while encodedSize(fitted) > cap, let last = taken.popLast() {
+                kept.remove(last)
+                fitted.revoked = build()
+            }
         }
+        take(Array(file.revoked.filter { own.contains($0) && !rows.contains($0) }.reversed()), cap: limit)
+        take(Array(file.revoked.filter { !own.contains($0) && !rows.contains($0) }.reversed()),
+             cap: max(encodedSize(fitted), limit - reserveBytes))
         return fitted
     }
 
@@ -469,7 +475,7 @@ final class AgentTrustStore {
         // limit only the most important revocations are written; the rest stay in
         // effect here and pending.
         var toWrite = next
-        if Self.encodedSize(next) > maxFileBytes {
+        if Self.encodedSize(next) > maxFileBytes - Self.reserveBytes {
             guard let fitted = Self.fitting(next, lastGood: lastGood, limit: maxFileBytes) else {
                 if !pending.isEmpty { needsAdopt = true }
                 return false
