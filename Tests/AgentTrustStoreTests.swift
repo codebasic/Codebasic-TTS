@@ -295,6 +295,55 @@ import Foundation
         precondition(restoring.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
         precondition(AgentTrustStore(url: restoreURL).lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
 
+        // An instance that does not hold the socket only reads: the old copy stays
+        // on disk until it takes the socket over, while the key is revoked for it.
+        try AgentTrustStore.writePrivately(beforeRevoke, restoreURL)
+        let standbyReader = restoring
+        standbyReader.adoptDisk(writeBack: false)
+        precondition(standbyReader.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+        let untouched = try Data(contentsOf: restoreURL)
+        precondition(untouched == beforeRevoke && standbyReader.hasUnsavedDenials)
+        standbyReader.adoptDisk()
+        precondition(!standbyReader.hasUnsavedDenials && !standbyReader.changedOnDisk)
+        precondition(AgentTrustStore(url: restoreURL).lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+
+        // Putting a known revocation back is retried when the write fails, so a
+        // restart afterwards does not bring the old approval back.
+        let restoreRetryURL = directory.appendingPathComponent("retry.json")
+        var restoreRetryWritable = true
+        let restoreRetrying = AgentTrustStore(url: restoreRetryURL, write: { bytes, url in
+            guard restoreRetryWritable else { throw POSIXError(.EIO) }
+            try AgentTrustStore.writePrivately(bytes, url)
+        })
+        _ = try restoreRetrying.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "K", host: hostA)
+        let restoreRetryRevoked = try restoreRetrying.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "R", host: hostB)
+        let restoreRetryBefore = try Data(contentsOf: restoreRetryURL)
+        precondition(restoreRetrying.forget(restoreRetryRevoked.id) && !restoreRetrying.hasUnsavedDenials)
+        try AgentTrustStore.writePrivately(restoreRetryBefore, restoreRetryURL)
+        restoreRetryWritable = false
+        restoreRetrying.adoptDisk()
+        precondition(restoreRetrying.lookup(keyID: restoreRetryRevoked.keyID, host: hostB) == .revoked)
+        precondition(restoreRetrying.hasUnsavedDenials && restoreRetrying.changedOnDisk)
+        restoreRetryWritable = true
+        restoreRetrying.adoptDisk()
+        precondition(!restoreRetrying.hasUnsavedDenials && !restoreRetrying.changedOnDisk)
+        precondition(AgentTrustStore(url: restoreRetryURL).lookup(keyID: restoreRetryRevoked.keyID, host: hostB) == .revoked)
+
+        // At the revocation cap, merging a list that differs by one entry keeps
+        // both the known one and the newest on disk (no cascade of evictions).
+        let capURL = directory.appendingPathComponent("cap.json")
+        let capped = AgentTrustStore(url: capURL)
+        for index in 0..<AgentTrustStore.maxRevoked { precondition(capped.forget(keyID: "R\(index)")) }
+        var shifted = try JSONDecoder().decode(AgentTrustStore.File.self, from: Data(contentsOf: capURL))
+        shifted.revoked = (1...AgentTrustStore.maxRevoked).map { "R\($0)" }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(shifted), capURL)
+        capped.adoptDisk()
+        precondition(!capped.hasUnsavedDenials && !capped.changedOnDisk)
+        let cappedAgain = AgentTrustStore(url: capURL)
+        for index in 0...AgentTrustStore.maxRevoked {
+            precondition(cappedAgain.lookup(keyID: "R\(index)", host: hostA) == .revoked)
+        }
+
         // Reconnect policy shared with the helper.
         precondition(AgentReconnect.next(after: "receiving_only", attempt: 3) == .done)
         precondition(AgentReconnect.next(after: "ready", attempt: 0) == .done)

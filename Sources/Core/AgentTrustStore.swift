@@ -133,8 +133,10 @@ final class AgentTrustStore {
     /// the file again when it takes the socket over and whenever the file changed
     /// since its own last read or write. Missing or unreadable after this instance
     /// knew approvals: nothing is trusted and receipt is off. The user's denials
-    /// not yet saved are applied again on top of what is read.
-    func adoptDisk() {
+    /// not yet saved are applied again on top of what is read. An instance that
+    /// does not hold the socket (`writeBack == false`) only reads: what it would
+    /// write stays pending for when it takes the socket over.
+    func adoptDisk(writeBack: Bool = true) {
         let known = file.revoked
         let disk = Self.readDisk(url)
         guard case .loaded(let loaded, let stamp) = disk else {
@@ -164,9 +166,15 @@ final class AgentTrustStore {
         // so every revocation this run knows is kept, also over a restored older
         // copy that predates it. Receipt choices are not merged this way: the user
         // may have turned receipt back on through another instance in between.
+        // A missing one becomes a pending denial like the user's own, so a failed
+        // write-back is retried and only a re-read file holding it settles it.
+        for keyID in known where !Self.holds(loaded, .revoke(keyID)) && !pending.contains(.revoke(keyID)) {
+            pending.append(.revoke(keyID))
+        }
         var merged = loaded
-        for keyID in known where !Self.holds(merged, .revoke(keyID)) { Self.apply(.revoke(keyID), to: &merged) }
-        for denial in pending { Self.apply(denial, to: &merged) }
+        // Merging never trims the list: trimming here would push out entries that
+        // the next pass adds back, until the newest revocations are lost.
+        for denial in pending { Self.apply(denial, to: &merged, trim: false) }
         guard merged != loaded else {
             // The file already says what the user asked for (or nothing is
             // pending), except one app's off for a row it does not have: that
@@ -177,6 +185,11 @@ final class AgentTrustStore {
             return
         }
         file = merged
+        guard writeBack else {
+            // Read again (and written) once this instance holds the socket.
+            needsAdopt = false
+            return
+        }
         _ = commit(merged, byUser: false)
     }
 
@@ -324,7 +337,7 @@ final class AgentTrustStore {
         return deny(next, .revoke(keyID))
     }
 
-    private static func apply(_ denial: Denial, to file: inout File) {
+    private static func apply(_ denial: Denial, to file: inout File, trim: Bool = true) {
         switch denial {
         case .receiptOff:
             file.autoReceive = false
@@ -333,7 +346,9 @@ final class AgentTrustStore {
             if let index = file.clients.firstIndex(where: { $0.id == id }) { file.clients[index].receivesDrafts = false }
         case .revoke(let keyID):
             file.clients.removeAll { $0.keyID == keyID }
-            if !file.revoked.contains(keyID) { revoke(keyID, in: &file) }
+            if !file.revoked.contains(keyID) {
+                if trim { revoke(keyID, in: &file) } else { file.revoked.append(keyID) }
+            }
         }
     }
 

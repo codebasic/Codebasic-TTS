@@ -48,7 +48,14 @@ enum TTSRuntime {
     /// from the environment.
     static let home = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TTS_TEST_HOME"]!, isDirectory: true)
     #else
-    static let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    /// The account's home from the user database, as the helper reads it.
+    /// `NSHomeDirectory()` follows `CFFIXED_USER_HOME`, an environment variable.
+    static let home: URL = {
+        guard let entry = getpwuid(getuid()), let dir = entry.pointee.pw_dir else {
+            return URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        }
+        return URL(fileURLWithPath: String(cString: dir), isDirectory: true)
+    }()
     #endif
 
     static func applicationSupport(home: URL = TTSRuntime.home) -> URL {
