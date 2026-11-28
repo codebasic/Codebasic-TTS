@@ -51,8 +51,10 @@ enum TTSRuntime {
     /// The account's home from the user database, as the helper reads it.
     /// `NSHomeDirectory()` follows `CFFIXED_USER_HOME`, an environment variable.
     static let home: URL = {
+        // The helper finds no key directory without it either; no environment
+        // fallback, so the app and the helper never disagree on the folder.
         guard let entry = getpwuid(getuid()), let dir = entry.pointee.pw_dir else {
-            return URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            preconditionFailure("no home directory for this account")
         }
         return URL(fileURLWithPath: String(cString: dir), isDirectory: true)
     }()

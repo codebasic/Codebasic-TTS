@@ -344,6 +344,28 @@ import Foundation
             precondition(cappedAgain.lookup(keyID: "R\(index)", host: hostA) == .revoked)
         }
 
+        // A standby that remembers older revocations takes over a file holding
+        // newer ones: the merge keeps both, the file's own entries count as the
+        // newest, and the next revocation does not push them out.
+        let takeoverURL = directory.appendingPathComponent("takeover.json")
+        var olderList = AgentTrustStore.File()
+        olderList.revoked = (0..<64).map { "older-\($0)" }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(olderList), takeoverURL)
+        let rememberer = AgentTrustStore(url: takeoverURL)
+        var newerList = AgentTrustStore.File()
+        newerList.revoked = (0..<64).map { "newer-\($0)" }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(newerList), takeoverURL)
+        rememberer.adoptDisk(writeBack: false)
+        precondition(rememberer.file.revoked == olderList.revoked + newerList.revoked)
+        rememberer.adoptDisk()
+        precondition(!rememberer.hasUnsavedDenials && rememberer.file.revoked == olderList.revoked + newerList.revoked)
+        precondition(rememberer.forget(keyID: "latest"))
+        let takenOver = AgentTrustStore(url: takeoverURL)
+        for keyID in olderList.revoked + newerList.revoked + ["latest"] {
+            precondition(takenOver.lookup(keyID: keyID, host: hostA) == .revoked)
+        }
+        precondition(takenOver.file.revoked.last == "latest")
+
         // Reconnect policy shared with the helper.
         precondition(AgentReconnect.next(after: "receiving_only", attempt: 3) == .done)
         precondition(AgentReconnect.next(after: "ready", attempt: 0) == .done)

@@ -73,7 +73,7 @@ Helpers/tts_mcp_client.py --helper "<앱>/Contents/Helpers/CodebasicAgentMCP" se
 - `connect host=<앱 식별자|unverified> key=<키 ID 앞 12자> lookup=<trusted|unknown|revoked|host_changed> result=<상태>`: 재연결 때 앱을 알아봤는지와 결과. 승인한 앱이 재시작 후 `lookup=trusted result=ready`(또는 `receiving_only`)이면 재승인 없이 연결된 것입니다.
 - `approve host=… client=… scope=<persistent|this_run> result=ok|store_failed`: 승인. `this_run`은 앱을 식별할 수 없어 이번 실행에만 허용한 경우입니다.
 - `revoke host=… client=… result=ok|unsaved`: 승인 철회.
-- `[AGENT-DRAFT] receipt host=… client=<승인 ID> pid=<도우미 프로세스> result=<accepted|duplicate|conflict|busy|rate_limited|instruction_required|unproven|invalid|upgrade_required|unconfirmed|disabled> display_len=<글자 수> speech_len=<글자 수>`: 대본 접수 결과. 본문은 남기지 않고 길이만 남깁니다.
+- `[AGENT-DRAFT] receipt host=… key=<키 ID 앞 12자> pid=<도우미 프로세스> result=<accepted|duplicate|conflict|busy|rate_limited|instruction_required|unproven|invalid|upgrade_required|unconfirmed|disabled> display_len=<글자 수> speech_len=<글자 수>`: 대본 접수 결과. 본문은 남기지 않고 길이만 남깁니다.
 - `[AGENT-SPEECH] request pid=<요청 프로세스> result=<accepted|duplicate|conflict|busy|invalid|unconfirmed> len=<글자 수>`: 음성 소켓 요청 결과. 이 소켓은 앱별 승인이 없으므로 앱 대신 요청한 프로세스 번호를 남깁니다.
 
 ### 에이전트 탭 자동 연결 (#31)

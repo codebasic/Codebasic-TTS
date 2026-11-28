@@ -1026,12 +1026,12 @@ import Security
         let socket = LocalApprovedSocket(peer: pair.peer, endpoint: AgentPairing.draftEndpoint(slot: pair.slot), directory: directory,
                                          lifetime: nil, maxFrame: AgentLimits.frameBytes,
                                          verified: Self.verifier(for: pair)) { [weak self] bytes, active in
-            // The result, the app (its signing identity, the approval id the
-            // connect/approve/revoke lines also show, and the helper pid) and the
-            // lengths only; never the text, title, instruction or request key.
+            // The result, the app (its signing identity, the key prefix the connect
+            // line also shows, and the helper pid) and the lengths only; never the
+            // text, title, instruction or request key.
             var lengths = (display: 0, speech: 0)
             func answer(_ status: String) -> Data {
-                Log.agent.info("[AGENT-DRAFT] receipt host=\(pair.host ?? "unverified", privacy: .public) client=\(pair.client.uuidString, privacy: .public) pid=\(pair.peer.pid, privacy: .public) result=\(status, privacy: .public) display_len=\(lengths.display, privacy: .public) speech_len=\(lengths.speech, privacy: .public)")
+                Log.agent.info("[AGENT-DRAFT] receipt host=\(pair.host ?? "unverified", privacy: .public) key=\(String(pair.keyID.prefix(12)), privacy: .public) pid=\(pair.peer.pid, privacy: .public) result=\(status, privacy: .public) display_len=\(lengths.display, privacy: .public) speech_len=\(lengths.speech, privacy: .public)")
                 return Self.reply(status)
             }
             guard let request = Self.decode(bytes) else { return answer("invalid") }

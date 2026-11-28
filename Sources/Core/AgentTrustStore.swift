@@ -78,7 +78,11 @@ final class AgentTrustStore {
     }
 
     static let maxClients = AgentPairing.slotCount
-    static let maxRevoked = 64
+    /// Revocations kept; the oldest fall out past this. A merge of two histories
+    /// may hold up to twice as many until the next revocation trims it. At about
+    /// 70 bytes per entry both stay well under the 256 KiB read limit.
+    static let maxRevoked = 1024
+    static let maxFileBytes = 256 * 1024
     // Approval does not expire. An approved app stays approved until the user
     // revokes it, its key changes, or it is launched by a different app.
 
@@ -171,9 +175,21 @@ final class AgentTrustStore {
         for keyID in known where !Self.holds(loaded, .revoke(keyID)) && !pending.contains(.revoke(keyID)) {
             pending.append(.revoke(keyID))
         }
+        // Revocations the file lacks go before the file's own, which are treated
+        // as the newest: a later trim (oldest first) drops these before anything
+        // the file recorded. Only a merge of more than twice the cap is trimmed
+        // here, and a revocation trimmed away is no longer pending.
         var merged = loaded
-        // Merging never trims the list: trimming here would push out entries that
-        // the next pass adds back, until the newest revocations are lost.
+        let missing = pending.compactMap { denial -> String? in
+            guard case .revoke(let keyID) = denial, !loaded.revoked.contains(keyID) else { return nil }
+            return keyID
+        }
+        merged.revoked = missing + loaded.revoked
+        if merged.revoked.count > 2 * Self.maxRevoked {
+            merged.revoked.removeFirst(merged.revoked.count - 2 * Self.maxRevoked)
+            let kept = Set(merged.revoked)
+            pending.removeAll { if case .revoke(let keyID) = $0 { return !kept.contains(keyID) }; return false }
+        }
         for denial in pending { Self.apply(denial, to: &merged, trim: false) }
         guard merged != loaded else {
             // The file already says what the user asked for (or nothing is
@@ -414,7 +430,9 @@ final class AgentTrustStore {
             needsAdopt = true
             return false
         }
-        guard let bytes = try? JSONEncoder().encode(next), (try? write(bytes, url)) != nil else {
+        // Never replace the file with one that could not be read back.
+        guard let bytes = try? JSONEncoder().encode(next), bytes.count <= Self.maxFileBytes,
+              (try? write(bytes, url)) != nil else {
             if !pending.isEmpty { needsAdopt = true }
             return false
         }
@@ -450,11 +468,11 @@ final class AgentTrustStore {
         guard fstat(fd, &meta) == 0 else { return .unreadable(nil) }
         let fileStamp = stamp(meta)
         guard (meta.st_mode & S_IFMT) == S_IFREG, meta.st_uid == getuid(),
-              meta.st_nlink == 1, meta.st_mode & 0o777 == 0o600, meta.st_size > 0, meta.st_size <= 256 * 1024
+              meta.st_nlink == 1, meta.st_mode & 0o777 == 0o600, meta.st_size > 0, meta.st_size <= maxFileBytes
         else { return .unreadable(fileStamp) }
         // A read error may be passing; only bytes that do not parse keep the stamp.
-        guard let bytes = try? reader.read(upToCount: 256 * 1024 + 1) else { return .unreadable(nil) }
-        guard bytes.count <= 256 * 1024,
+        guard let bytes = try? reader.read(upToCount: maxFileBytes + 1) else { return .unreadable(nil) }
+        guard bytes.count <= maxFileBytes,
               let loaded = try? JSONDecoder().decode(File.self, from: bytes), loaded.version == 1,
               loaded.clients.count <= maxClients,
               loaded.clients.allSatisfy({ AgentPairingProof.keyID($0.publicKey) == $0.keyID }),
