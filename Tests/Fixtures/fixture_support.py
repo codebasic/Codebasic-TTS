@@ -68,12 +68,41 @@ def sign(path, identifier, certificate=False, runtime=True, entitlements=None):
 def approve(server, client):
     """Since per-app approval (#13), turning receipt on no longer pairs a new
     agent app: its request has to be approved, as the user would in the Agent tab.
-    Approves `client`'s pending request and returns its status afterwards."""
+    Approves `client`'s own pending request, found by its helper's PID (`client`
+    is started through a launcher), and returns its status afterwards."""
     import json
     state = client.status()
     if state != "approval_required":
         return state
-    pending = json.loads(server("requests"))
-    assert len(pending) == 1, pending
+    helper = helper_pid(client.proc.pid)
+    everything = json.loads(server("requests"))
+    pending = [request for request in everything if request["pid"] == helper]
+    assert len(pending) == 1, (helper, everything)
     assert server("approve " + pending[0]["id"]) == "ok"
     return client.status()
+
+
+def helper_pid(launcher_pid, timeout=5.0):
+    """The one child a registered agent host started: the helper itself.
+    Tests that act on "the helper" must use this PID, not the launcher's."""
+    import time
+    deadline = time.monotonic() + timeout
+    while True:
+        found = subprocess.run(["/usr/bin/pgrep", "-P", str(launcher_pid)], capture_output=True, text=True).stdout.split()
+        if len(found) == 1:
+            return int(found[0])
+        assert time.monotonic() < deadline, (launcher_pid, found)
+        time.sleep(0.05)
+
+
+def kill_helper(launcher, pid):
+    """SIGKILL the helper `pid` (never its launcher) and confirm it died of it: the host
+    reaps it and exits 71, its status for a child that did not exit normally."""
+    import signal
+    os.kill(pid, signal.SIGKILL)
+    assert launcher.wait(timeout=8) == 71, launcher.returncode
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    raise AssertionError(f"helper {pid} still exists after SIGKILL")

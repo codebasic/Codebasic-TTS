@@ -161,12 +161,15 @@ def main(real_idle):
             shot = server.snapshot()
             assert shot["persistent"] and shot["trusted"] == [slot_a] and shot["auto"] and shot["hosts"][0]
             assert trust.stat().st_mode & 0o777 == 0o600
-            ok(f"first pairing: refused before approval, one click ({clicks}), client key remembered ({shot['hosts'][0].split(':')[0]} launcher)")
+            # Two user actions since per-app approval (#13): receipt on, then this app's approval.
+            assert clicks == 2
+            ok(f"first pairing: refused before approval, two clicks (receipt on, approve), client key remembered ({shot['hosts'][0].split(':')[0]} launcher)")
 
             if real_idle:
                 idle = int(os.environ.get("TTS_REAL_IDLE_SECONDS", "620"))
                 assert idle > 600
                 instruction = None
+                clicks_before_idle = clicks
                 if real_idle == "linked":
                     assert server("select") == "ok" and a.status() == "ready"
                     instruction = a.read_instruction()
@@ -185,7 +188,10 @@ def main(real_idle):
                     after = a.send("idle-after", "유휴 뒤 대본\n둘째 줄")
                 assert after["status"] == "accepted", after
                 shot = server.snapshot()
-                assert shot["tabs"] and len(server.documents()) == 2 and shot["receiving"] and clicks == 1
+                # No new approval across the idle: nothing was clicked, nothing is waiting for one,
+                # and the same single app is still the trusted one.
+                assert shot["tabs"] and len(server.documents()) == 2 and shot["receiving"] and clicks == clicks_before_idle
+                assert json.loads(server("requests")) == [] and shot["trusted"] == [slot_a] and not shot["awaiting"]
                 if instruction:
                     assert shot["shared"] and shot["associated"] == instruction["profile"]
                     assert server("change") == "ok"
@@ -208,12 +214,18 @@ def main(real_idle):
             a = client()
             assert a.status() == "receiving_only" and server.snapshot()["persistent"]
             assert a.send("after-exit", "정상 종료 뒤 대본")["status"] == "accepted"
-            a.close(kill=True)
+            # SIGKILL the helper the app is connected to, not the registered host that launched it.
+            killed = fs.helper_pid(a.proc.pid)
+            assert [row["pid"] for row in json.loads(server("clients")) if row["pid"]] == [killed]
+            fs.kill_helper(a.proc, killed)
+            a.close()
             time.sleep(0.3)
+            assert not server.snapshot()["paired"]
             a = client()
             assert a.status() == "receiving_only"
+            assert fs.helper_pid(a.proc.pid) != killed
             assert a.send("after-kill", "비정상 종료 뒤 대본")["status"] == "accepted"
-            ok("client restart: clean exit and SIGKILL both reconnect with no click and receive")
+            ok("client restart: clean exit and SIGKILL of the helper itself both reconnect with no click and receive")
 
             assert a.send("turn-1", texts[1])["status"] == "duplicate"
             assert a.send("turn-1", "같은 키 다른 본문")["status"] == "conflict"
@@ -382,7 +394,7 @@ def main(real_idle):
             assert a.send("seventh", "일곱 번째")["status"] == "accepted"
             assert len(server.documents()) == 7 and any(server.snapshot()["dirty"])
             ok("lost reply: one retry on the same connection with a new request id is a duplicate; edits kept, and a seventh draft is stored beside them")
-            print(f"approvals clicked in total: {clicks} (first pairing, after key loss, after forget)")
+            print(f"approvals clicked in total: {clicks} (receipt on and first approval, after key loss, after forget)")
         finally:
             for session in opened:
                 try:

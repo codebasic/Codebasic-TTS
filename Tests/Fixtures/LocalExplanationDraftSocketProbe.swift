@@ -40,7 +40,8 @@ enum CodeExplanation { static let noChange = "변경 없음" }
         case "clients":
             let rows: [[String: Any]] = access.connections.map { client in
                 ["id": client.id.uuidString, "label": client.label, "state": client.state.rawValue,
-                 "persistent": client.persistent, "host": client.host ?? "", "receiptEnabled": client.receiptEnabled]
+                 "persistent": client.persistent, "host": client.host ?? "", "receiptEnabled": client.receiptEnabled,
+                 "pid": Int(client.helperPID ?? 0)]
             }
             report(String(decoding: try! JSONSerialization.data(withJSONObject: rows), as: UTF8.self))
         case "requests":
