@@ -79,8 +79,9 @@ final class AgentTrustStore {
 
     static let maxClients = AgentPairing.slotCount
     /// The read and write limit. Revocations have no count limit; at about 70
-    /// bytes each, this holds some 240,000 of them. Only past it does a write
-    /// leave the oldest revocations of apps without an approval row out.
+    /// bytes each, this holds some 240,000 of them. Near it, approvals are no
+    /// longer saved, and a new revocation of an app without an approval row stays
+    /// in effect for this run only rather than push a saved one out.
     static let defaultMaxFileBytes = 16 * 1024 * 1024
     let maxFileBytes: Int
     // Approval does not expire. An approved app stays approved until the user
@@ -200,28 +201,34 @@ final class AgentTrustStore {
             needsAdopt = false
             return
         }
-        _ = commit(merged, byUser: false)
+        _ = commit(merged, byUser: false, denial: true)
     }
 
     private static func encodedSize(_ file: File) -> Int {
         (try? JSONEncoder().encode(file))?.count ?? Int.max
     }
 
-    /// Room kept below the limit for changes that are not revocations (one
-    /// app's receipt, the overall choice, an approval row), so saving them never
-    /// has to push a saved revocation out.
+    /// Room kept below the limit for writes that are not denials (an approval,
+    /// a key change, a reconnect time, turning receipt on). Past the limit less
+    /// this, such a write is refused if it would make the file larger, so this
+    /// room is only ever used by denials.
     static let reserveBytes = 8 * 1024
+    /// Room a denial that adds a revocation of an app without a row leaves free,
+    /// for receipt offs (at most a few hundred bytes for all slots), so turning
+    /// receipt off never has to push a saved revocation out.
+    static let flagReserveBytes = 1024
 
-    /// What is written when `file` would pass the limit. A denial is always
-    /// written and a saved revocation is never pushed out by this app's own
-    /// writes:
+    /// What a denial writes when `file` would pass the limit less
+    /// `flagReserveBytes`. A saved revocation is never pushed out by this app's
+    /// own writes:
     /// - every revocation that removes a row of the last intact file;
     /// - that file's own revocations (newest first, up to the limit, which they
     ///   only miss if that file came from elsewhere already at the limit);
-    /// - other revocations, newest first, only up to the limit less the reserve.
+    /// - revocations the user asked for that are not saved yet, then any others,
+    ///   newest first, up to the limit less `flagReserveBytes`.
     /// What is left out stays in effect for this run. Nil only if the rows'
     /// revocations alone do not fit, which the client limit rules out.
-    private static func fitting(_ file: File, lastGood: File?, limit: Int) -> File? {
+    private static func fitting(_ file: File, lastGood: File?, asked: Set<String>, limit: Int) -> File? {
         let rows = Set((lastGood?.clients ?? []).map(\.keyID))
         let own = Set(lastGood?.revoked ?? [])
         let required = file.revoked.filter { rows.contains($0) }
@@ -233,11 +240,13 @@ final class AgentTrustStore {
         // Takes entries in order while the exact size stays within `cap`.
         func take(_ entries: [String], cap: Int) {
             var size = encodedSize(fitted)
+            var empty = kept.isEmpty
             for keyID in entries {
-                // Each entry adds its quoted bytes and a comma.
-                let cost = keyID.utf8.count + 3
+                // Its quoted bytes, and a comma unless the list was empty.
+                let cost = keyID.utf8.count + 2 + (empty ? 0 : 1)
                 guard size + cost <= cap else { break }
                 size += cost
+                empty = false
                 kept.insert(keyID)
             }
             fitted.revoked = build()
@@ -247,9 +256,13 @@ final class AgentTrustStore {
                 fitted.revoked = build()
             }
         }
-        take(Array(file.revoked.filter { own.contains($0) && !rows.contains($0) }.reversed()), cap: limit)
-        take(Array(file.revoked.filter { !own.contains($0) && !rows.contains($0) }.reversed()),
-             cap: max(encodedSize(fitted), limit - reserveBytes))
+        let rest = file.revoked.filter { !rows.contains($0) }
+        take(Array(rest.filter { own.contains($0) }.reversed()), cap: limit)
+        let small = limit - flagReserveBytes
+        take(Array(rest.filter { !own.contains($0) && asked.contains($0) }.reversed()),
+             cap: max(encodedSize(fitted), small))
+        take(Array(rest.filter { !own.contains($0) && !asked.contains($0) }.reversed()),
+             cap: max(encodedSize(fitted), small))
         return fitted
     }
 
@@ -377,7 +390,7 @@ final class AgentTrustStore {
         guard let index = file.clients.firstIndex(where: { $0.id == id }) else { return }
         var next = file
         next.clients[index].lastSeen = now()
-        _ = commit(next, byUser: false)
+        _ = commit(next, byUser: false, denial: false)
     }
 
     /// Forgetting tombstones the key, so the same credential cannot come back
@@ -433,7 +446,7 @@ final class AgentTrustStore {
     private func deny(_ next: File, _ denial: Denial) -> Bool {
         if !pending.contains(denial) { pending.append(denial) }
         file = next
-        if !closedByDisk { _ = commit(next, byUser: false) }
+        if !closedByDisk { _ = commit(next, byUser: false, denial: true) }
         guard pending.contains(denial) else { return true }
         // Try again at the next check, even if nothing else changes the file.
         if !closedByDisk || readFailed { needsAdopt = true }
@@ -447,7 +460,7 @@ final class AgentTrustStore {
     /// on top) and the grant is refused.
     private func grant(_ next: File, byUser: Bool) -> Bool {
         let before = file
-        guard commit(next, byUser: byUser) else { return false }
+        guard commit(next, byUser: byUser, denial: false) else { return false }
         guard lastCommitSeen else {
             // Nothing granted stays in memory, even if the file is now gone.
             file = before
@@ -461,7 +474,7 @@ final class AgentTrustStore {
     /// file shows up there, its own writes do not settle pending denials.
     private var recreated = false
 
-    private func commit(_ next: File, byUser: Bool) -> Bool {
+    private func commit(_ next: File, byUser: Bool, denial: Bool) -> Bool {
         lastCommitSeen = false
         // A file written where the last one vanished may be replaced by the
         // original again, so pending denials are not settled by it.
@@ -471,24 +484,42 @@ final class AgentTrustStore {
             needsAdopt = true
             return false
         }
-        // Never replace the file with one that could not be read back. Past the
+        // Never replace the file with one that could not be read back. Near the
         // limit only the most important revocations are written; the rest stay in
         // effect here and pending.
         var toWrite = next
-        if Self.encodedSize(next) > maxFileBytes - Self.reserveBytes {
-            guard let fitted = Self.fitting(next, lastGood: lastGood, limit: maxFileBytes) else {
+        if denial || readFailed {
+            // A denial, or the user's turning receipt on over an unreadable file.
+            if Self.encodedSize(next) > maxFileBytes - Self.flagReserveBytes {
+                let asked = Set(pending.compactMap { item -> String? in
+                    if case .revoke(let keyID) = item { return keyID }
+                    return nil
+                })
+                guard let fitted = Self.fitting(next, lastGood: lastGood, asked: asked, limit: maxFileBytes) else {
+                    if !pending.isEmpty { needsAdopt = true }
+                    return false
+                }
+                toWrite = fitted
+            }
+        } else if Self.encodedSize(next) > maxFileBytes - Self.reserveBytes {
+            // Not a denial: only the revocations the file holds are written, and
+            // the file may not grow past the limit less the reserve.
+            let base = onDisk ?? lastGood
+            let keep = Set((base?.revoked ?? []) + (base?.clients ?? []).map(\.keyID))
+            toWrite.revoked = next.revoked.filter { keep.contains($0) }
+            let bound = min(maxFileBytes, max(maxFileBytes - Self.reserveBytes, base.map(Self.encodedSize) ?? 0))
+            guard Self.encodedSize(toWrite) <= bound else {
                 if !pending.isEmpty { needsAdopt = true }
                 return false
             }
-            toWrite = fitted
-            if !readFailed, !closedByDisk, toWrite == onDisk, diskStamp != nil, Self.stamp(url) == diskStamp {
-                // Nothing more fits: the file already holds all it can.
-                file = next
-                needsAdopt = false
-                lastCommitSeen = true
-                if !recreated { pending.removeAll { Self.holds(toWrite, $0) } }
-                return true
-            }
+        }
+        if toWrite != next, !readFailed, !closedByDisk, toWrite == onDisk, diskStamp != nil, Self.stamp(url) == diskStamp {
+            // Nothing more fits: the file already holds all it can.
+            file = next
+            needsAdopt = false
+            lastCommitSeen = true
+            if !recreated { pending.removeAll { Self.holds(toWrite, $0) } }
+            return true
         }
         guard let bytes = try? JSONEncoder().encode(toWrite), bytes.count <= maxFileBytes,
               (try? write(bytes, url)) != nil else {
