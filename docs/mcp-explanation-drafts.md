@@ -64,7 +64,7 @@ Helpers/tts_mcp_client.py --helper "<앱>/Contents/Helpers/CodebasicAgentMCP" se
 
 ## 연결 로그로 확인
 
-앱은 연결 판단마다 `agent` 카테고리에 `[AGENT-CONN]` 한 줄을, 대본 접수와 음성 요청마다 각각 `[AGENT-DRAFT]`, `[AGENT-SPEECH]` 한 줄을 남깁니다. 대본·지시·키는 기록하지 않습니다.
+앱은 연결 판단마다 `agent` 카테고리에 `[AGENT-CONN]` 한 줄을 남깁니다. 접수 처리기에 도달한 대본과 음성 요청은 처리 결과를 각각 `[AGENT-DRAFT]`, `[AGENT-SPEECH]` 한 줄로 남깁니다. 그 전에 끊긴 요청은 기록하지 않습니다. 대본이 피어·프레임 검증에서 거절된 경우와, 음성 요청이 UID 확인에 실패하거나 프레임 읽기 시간을 넘긴 경우가 여기에 해당합니다. 대본·지시·키는 기록하지 않습니다.
 
 ```sh
 /usr/bin/log show --last 1h --info --style compact --predicate 'subsystem == "com.seongjoo.SelectedTextTTS" AND category == "agent"'
