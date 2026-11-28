@@ -272,7 +272,7 @@ import Foundation
         let restoring = AgentTrustStore(url: restoreURL)
         let keptKey = P256.Signing.PrivateKey().publicKey.x963Representation
         let revokedKey = P256.Signing.PrivateKey().publicKey.x963Representation
-        let kept = try restoring.trust(publicKey: keptKey, label: "K", host: hostA)
+        let keptRow = try restoring.trust(publicKey: keptKey, label: "K", host: hostA)
         let revokedRow = try restoring.trust(publicKey: revokedKey, label: "R", host: hostB)
         precondition(restoring.setAutoReceive(true))
         let beforeRevoke = try Data(contentsOf: restoreURL)
@@ -283,11 +283,11 @@ import Foundation
         try AgentTrustStore.writePrivately(beforeRevoke, restoreURL)
         restoring.adoptDisk()
         precondition(restoring.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
-        precondition(restoring.clients.map(\.id) == [kept.id] && !restoring.changedOnDisk)
+        precondition(restoring.clients.map(\.id) == [keptRow.id] && !restoring.changedOnDisk)
         precondition(!restoring.setReceiptEnabled(true, for: revokedRow.id))
         let restoredAgain = AgentTrustStore(url: restoreURL)
         precondition(restoredAgain.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
-        precondition(restoredAgain.clients.map(\.id) == [kept.id])
+        precondition(restoredAgain.clients.map(\.id) == [keptRow.id])
         // The same when the old copy comes back while this instance holds it in
         // memory (no missing period in between).
         try AgentTrustStore.writePrivately(beforeRevoke, restoreURL)
