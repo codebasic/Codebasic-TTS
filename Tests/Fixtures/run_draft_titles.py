@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Draft titles, the submission guide and the stored draft list, end to end: the real
 signed helper, the app's real session controller and its SQLite draft store, synthetic
-Korean drafts only. Built and run under build/; client keys use one-off keychain slots
-that are deleted at the end. Nothing is synthesized or played and no provider is called.
+Korean drafts only. Built and run under a temporary root in build/, client keys
+included (`-D TTS_FIXTURE_HOME`). Nothing is synthesized or played and no provider is called.
 """
 import json
 import os
@@ -14,6 +14,7 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import fixture_support as fs  # noqa: E402
 from run_persistent_pairing import BUILD, Server, Session, build, digest, ok, passed  # noqa: E402
 
 FAMILY = "👨‍👩‍👧‍👦"
@@ -25,9 +26,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="t", dir=BUILD) as temp:
         root = Path(temp)
         build(root)
+        # A certificate-signed launcher is a registered agent app: its approval
+        # survives the app restarts below (#13). An unverified one lasts one run.
+        from run_agent_app_connections import build_hosts
+        hosts = build_hosts(root, fs.compile_env(root, BUILD / "module-cache"))
         ipc = "codebasic-tts-mcp-" + str(os.getuid())
-        server_env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root)}
-        client_env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]}
+        server_env = fs.env(root)
+        client_env = fs.env(root)
         helper = str(root / "helper")
 
         def app():
@@ -41,7 +46,7 @@ def main():
         server = a = None
         try:
             # Before any app is running or anything is approved: the format is still readable.
-            a = Session(helper, slot, cwd=root, env=client_env)
+            a = Session(helper, slot, launcher=[str(hosts["A"])], cwd=root, env=client_env)
             listed = {tool["name"]: tool for tool in a._request("tools/list", {})[1]["result"]["tools"]}
             guide = a.guide()
             assert a.status() == "app_unavailable"
@@ -59,7 +64,8 @@ def main():
             ok("guide: readable with no app and no approval; fields, required sets and descriptions equal tools/list; examples fit the schema; nothing of the user's in it")
 
             server = app()
-            assert server("enable") == "ok" and a.status() == "receiving_only"
+            # Receipt on, then the one approval a new agent app needs (#13).
+            assert server("enable") == "ok" and fs.approve(server, a) == "receiving_only"
             assert a.guide() == guide and server.snapshot()["tabs"] == [] and a.status() == "receiving_only"
 
             # The guide's own plain example, sent as written.

@@ -24,10 +24,6 @@ with tempfile.TemporaryDirectory(prefix="preview-isolation-", dir=BUILD) as temp
 
     sources = root / "Sources"
     shutil.copytree(REPO / "Sources", sources)
-    runtime = sources / "Core/TTSRuntime.swift"
-    text = runtime.read_text()
-    assert text.count("NSHomeDirectory()") == 1
-    runtime.write_text(text.replace("NSHomeDirectory()", 'ProcessInfo.processInfo.environment["TTS_TEST_HOME"]!'))
     with (sources / "App/AppDelegate.swift").open("a") as app:
         app.write("\nextension AppDelegate { func syntheticPreviewMenu() { setUpMainMenu() } }\n")
     swift_files = sorted(str(path) for path in sources.rglob("*.swift") if path.name != "main.swift")
@@ -35,7 +31,8 @@ with tempfile.TemporaryDirectory(prefix="preview-isolation-", dir=BUILD) as temp
     sdk = subprocess.check_output(["/usr/bin/xcrun", "--sdk", "macosx26.5", "--show-sdk-path"], text=True).strip()
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "TTS_TEST_HOME": str(home), "TMPDIR": str(root)}
     subprocess.run(
-        ["/usr/bin/swiftc", "-D", "TTS_LOCAL_PREVIEW", "-o", str(binary), *swift_files,
+        # `-D TTS_FIXTURE_HOME` takes the home from TTS_TEST_HOME (fixture builds only).
+        ["/usr/bin/swiftc", "-D", "TTS_LOCAL_PREVIEW", "-D", "TTS_FIXTURE_HOME", "-o", str(binary), *swift_files,
          str(HERE / "TTSPreviewIsolation.swift"), "-framework", "AppKit", "-framework", "SwiftUI",
          "-framework", "AVFoundation", "-framework", "Carbon", "-framework", "ApplicationServices", "-lsqlite3"],
         check=True, timeout=130, env={**env, "SDKROOT": sdk, "CLANG_MODULE_CACHE_PATH": str(CACHE)},

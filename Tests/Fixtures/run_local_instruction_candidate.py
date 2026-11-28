@@ -6,10 +6,13 @@ import re
 from pathlib import Path
 import selectors
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+import fixture_support as fs  # noqa: E402
 BODY = "합성 지시만 반환합니다. __init__, 0.84\n"
 REVISION = hashlib.sha256(b"tts-profile-v1\0explain\0" + BODY.encode()).hexdigest()
 
@@ -72,22 +75,20 @@ cache = build / "clt-check" / "cache"
 cache.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="i", dir=build) as temp:
     root = Path(temp)
-    env = {"PATH":"/usr/bin:/bin", "HOME":str(root)}
-    sdk = subprocess.check_output(["/usr/bin/xcrun", "--sdk", "macosx26.5", "--show-sdk-path"], text=True).strip()
+    env = fs.env(root)
     binary = root / "probe"
-    subprocess.run(["/usr/bin/swiftc", str(REPO / "Sources/Core/TTSRuntime.swift"), str(REPO / "Sources/App/LocalInstructionSocket.swift"),
+    subprocess.run(["/usr/bin/swiftc", *fs.FLAGS, str(REPO / "Sources/Core/TTSRuntime.swift"), str(REPO / "Sources/App/LocalInstructionSocket.swift"),
                     str(HERE / "LocalInstructionSocketProbe.swift"), "-o", str(binary)], check=True, timeout=90,
-                   env={**env, "SDKROOT":sdk, "CLANG_MODULE_CACHE_PATH":str(cache)})
-    # Use an existing locally trusted signing identity; do not mint a test identity.
-    trusted_app = build / "Codebasic TTS.app"
-    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(trusted_app)], check=True, timeout=10)
-    signed = subprocess.run(["/usr/bin/codesign", "-dr", "-", str(trusted_app)],
+                   env=fs.compile_env(root, cache))
+    # The adapter pins the app's certificate leaf, so the probe needs a certificate
+    # signature (CODESIGN_IDENTITY); it carries the fixture identifier, not the product's.
+    fs.sign(binary, fs.APP_ID, certificate=True, runtime=False)
+    signed = subprocess.run(["/usr/bin/codesign", "-dr", "-", str(binary)],
                            check=True, capture_output=True, text=True, timeout=10)
-    anchor = re.search(r'certificate\s+leaf\s*=\s*H["\']?([a-fA-F0-9]{40})', signed.stdout + signed.stderr)
+    # A self-signed certificate is its own root, so some signers state it as "root".
+    anchor = re.search(r'certificate\s+(?:leaf|root)\s*=\s*H["\']?([a-fA-F0-9]{40})', signed.stdout + signed.stderr)
     if anchor is None:
-        raise RuntimeError("An already trusted signed app candidate is needed; this test will not enroll a new certificate")
-    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "Codebasic TTS Local", "--identifier",
-                    "com.seongjoo.SelectedTextTTS", str(binary)], check=True, timeout=12)
+        raise RuntimeError("The probe has no certificate leaf; set CODESIGN_IDENTITY to a certificate identity")
     env["CODEBASIC_TTS_SIGNER_SHA1"] = anchor.group(1)
     # A relative socket under the fixture's build directory also fits AF_UNIX
     # when the checkout is in a deeply nested worktree.
@@ -97,7 +98,11 @@ with tempfile.TemporaryDirectory(prefix="i", dir=build) as temp:
     assert original.count(needle) == 1
     script.write_text(original.replace(needle, 'return Path('+json.dumps(root.name + "/i.sock")+')'))
     (root / "mcp_speech.py").write_bytes((REPO / "scripts/mcp_speech.py").read_bytes())
-    (root / "tts_mcp_app_identity.py").write_bytes((REPO / "scripts/tts_mcp_app_identity.py").read_bytes())
+    identity = (REPO / "scripts/tts_mcp_app_identity.py").read_text()
+    product = 'BUNDLE_IDENTIFIER = "com.seongjoo.SelectedTextTTS"'
+    assert identity.count(product) == 1
+    # The adapter copy expects the fixture identity, so no product-ID signature is needed.
+    (root / "tts_mcp_app_identity.py").write_text(identity.replace(product, f'BUNDLE_IDENTIFIER = "{fs.APP_ID}"'))
     wrong_pin = "0" * 40 if anchor.group(1) != "0" * 40 else "1" * 40
     allowed, unrelated = start_stdio(script, env, build), start_stdio(script, env, build)
     wrong_signer = start_stdio(script, {**env, "CODEBASIC_TTS_SIGNER_SHA1": wrong_pin}, build)

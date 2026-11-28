@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Native signed CLI + app-side gate, offscreen/synthetic; all files in build/."""
+"""Native signed CLI + app-side gate, offscreen/synthetic; all files in build/.
+
+Built with `-D TTS_FIXTURE_HOME` (fixture identity, home and sockets under the root).
+"""
 import argparse
 import json
 import os
@@ -9,14 +12,15 @@ import selectors
 import socket
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-BUILD = Path(os.environ.get("TTS_BUILD_DIR", REPO / "build")).resolve()
-SOURCES = REPO / "Sources"
-APP_ID = "com.seongjoo.SelectedTextTTS"
+sys.path.insert(0, str(HERE))
+import fixture_support as fs  # noqa: E402
+from fixture_support import APP_ID, BUILD, SOURCES  # noqa: E402
 FIXTURE_SELECTOR = "66666666-6666-4666-8666-666666666666"
 
 
@@ -83,17 +87,11 @@ def main(preview):
     with tempfile.TemporaryDirectory(prefix="v", dir=BUILD) as temp:
         root = Path(temp)
         helper_src = REPO / "Helpers/AgentCatalogMCP.swift"
-        runtime = root / "TTSRuntime.swift"
-        original = (SOURCES / "Core/TTSRuntime.swift").read_text()
-        path = r'"/private/tmp/\(prefix)-\(uid)"'
-        assert original.count(path) == 1
-        runtime.write_text(original.replace(path, r'"\(prefix)-\(uid)"'))
-        sdk = subprocess.check_output(["/usr/bin/xcrun","--sdk","macosx26.5","--show-sdk-path"], text=True).strip()
-        env = {"PATH":"/usr/bin:/bin", "HOME":str(root), "TMPDIR":str(root)}
-        compile_env = {**env, "SDKROOT":sdk, "CLANG_MODULE_CACHE_PATH":str(BUILD/"module-cache")}
-        common = [runtime, SOURCES/"App/AgentPeerSigning.swift", SOURCES/"Core/AgentCatalog.swift"]
+        env = fs.env(root)
+        compile_env = fs.compile_env(root, BUILD / "module-cache")
+        common = [SOURCES/"Core/TTSRuntime.swift", SOURCES/"App/AgentPeerSigning.swift", SOURCES/"Core/AgentCatalog.swift"]
         server_src = [SOURCES/"App/LocalInstructionSocket.swift", SOURCES/"App/AgentSessionController.swift",
-                      SOURCES/"Core/AgentTrustStore.swift",
+                      SOURCES/"Core/Logging.swift", SOURCES/"Core/AgentTrustStore.swift",
                       SOURCES/"Core/AgentDeliveryProofs.swift", SOURCES/"Core/ExplanationDraftWorkspace.swift", SOURCES/"Core/DraftStore.swift",
                       SOURCES/"Core/AgentInstructionEditing.swift",
                       HERE / "LocalExplanationDraftSocketProbe.swift"]
@@ -102,13 +100,13 @@ def main(preview):
 
         def compile_signed(name, identifier, files, preview_build):
             binary = root / name
-            flags = ["-D", "TTS_LOCAL_PREVIEW"] if preview_build else []
+            flags = [*fs.FLAGS, *(["-D", "TTS_LOCAL_PREVIEW"] if preview_build else [])]
+            if binary.name.endswith("server"):
+                flags.append("-lsqlite3")
             subprocess.run(["/usr/bin/swiftc",*flags,"-framework","Security",*map(str,common+files),"-o",str(binary)],
-                           check=True, timeout=120, env=compile_env)
-            subprocess.run(["/usr/bin/codesign","--force","--options","runtime","--timestamp=none",
-                            "--sign",os.environ.get("CODESIGN_IDENTITY","Codebasic TTS Local"),
-                            "--identifier",identifier,str(binary)], check=True, timeout=15)
-            subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(binary)], check=True, timeout=15)
+                           check=True, timeout=300, env=compile_env)
+            # The peer check pins a certificate leaf, so these need a certificate.
+            fs.sign(binary, identifier, certificate=True)
 
         for name, identifier, files in (("helper",app_id+".agent-helper",[helper_src]),
                                         ("server",app_id,server_src),
@@ -119,9 +117,7 @@ def main(preview):
             compile_signed("product-server", APP_ID, server_src, False)
             compile_signed("wrong-id", APP_ID+".agent-helper", [helper_src], True)
         shutil.copy2(root / "server", root / "unhardened")
-        subprocess.run(["/usr/bin/codesign","--force","--timestamp=none",
-                        "--sign",os.environ.get("CODESIGN_IDENTITY","Codebasic TTS Local"),
-                        "--identifier",app_id,str(root / "unhardened")], check=True, timeout=15)
+        fs.sign(root / "unhardened", app_id, certificate=True, runtime=False)
         # Known zero-capability value; explicitly does not enable a network client.
         marker = {"com.apple.security.network.client": False}
         entitlements = root / "TestEntitlements.plist"
@@ -129,23 +125,25 @@ def main(preview):
         for base, identifier in (("helper", app_id+".agent-helper"), ("server", app_id)):
             entitled = root / ("entitled-" + base)
             shutil.copy2(root / base, entitled)
-            subprocess.run(["/usr/bin/codesign","--force","--timestamp=none","--options","runtime",
-                            "--sign",os.environ.get("CODESIGN_IDENTITY","Codebasic TTS Local"),
-                            "--identifier",identifier,"--entitlements",str(entitlements),str(entitled)], check=True, timeout=15)
-            subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(entitled)], check=True, timeout=15)
+            fs.sign(entitled, identifier, certificate=True, entitlements=entitlements)
             embedded = subprocess.check_output(["/usr/bin/codesign","--display","--xml","--entitlements","-",str(entitled)],
                                                stderr=subprocess.DEVNULL, timeout=12)
             assert plistlib.loads(embedded) == marker
 
-        def launch(path, *args):
-            return subprocess.Popen([str(root/path),*args], cwd=root, env=env, stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # Two sessions of one agent app share its key only when the app is a registered,
+        # certificate-signed host (#13); an unverified host gets a key per helper process.
+        from run_agent_app_connections import build_hosts
+        hosts = build_hosts(root, compile_env)
+
+        def launch(path, *args, host=None):
+            return subprocess.Popen([*([str(hosts[host])] if host else []), str(root/path), *args], cwd=root, env=env,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
         # Expected hash is absolute; socket address remains relative to this isolated fixture.
         # No PIN environment, PID arguments, or manually prepared sockets are given to clients.
         process = []
-        def start(name, *args):
-            proc = launch(name, *args)
+        def start(name, *args, host=None):
+            proc = launch(name, *args, host=host)
             process.append(proc)
             return proc
 
@@ -157,7 +155,21 @@ def main(preview):
         def status(client):
             return rpc(client, "tools/call", {"name":"tts_agent_status"})["structuredContent"]["status"]
 
-        a, b, other, entitled_helper = [start(name) for name in ("helper", "helper", "other", "entitled-helper")]
+        def approved(server, client):
+            """Receipt on no longer pairs a new agent app (#13): approve its request,
+            as the user would in the Agent tab, and return its status afterwards."""
+            state = status(client)
+            if state != "approval_required":
+                return state
+            pending = json.loads(command(server, "requests"))
+            # A directly started helper is matched by PID; a launched one is the only request.
+            pending = [r for r in pending if r["pid"] == client.pid] or pending
+            assert len(pending) == 1, pending
+            assert command(server, "approve " + pending[0]["id"]) == "ok"
+            return status(client)
+
+        a, b = start("helper", host="A"), start("helper", host="A")
+        other, entitled_helper = start("other"), start("entitled-helper")
         try:
             for h in a,b,other,entitled_helper: initialize(h, server_name)
             assert status(a) == "app_unavailable"
@@ -168,7 +180,7 @@ def main(preview):
                 product_ipc = "codebasic-tts-mcp-" + str(os.getuid())
                 product_server = start_server("product-server", "product-helper", directory=product_ipc)
                 assert command(product_server, "pair") == "ok" and command(product_server, "enable") == "ok"
-                assert status(product) == "receiving_only" and status(a) == "app_unavailable"
+                assert approved(product_server, product) == "receiving_only" and status(a) == "app_unavailable"
                 rejected = start_server(helper="wrong-id")
                 wrong_id = start("wrong-id")
                 initialize(wrong_id, server_name)
@@ -178,7 +190,7 @@ def main(preview):
                 assert command(rejected, "end") == "ok"
                 local = start_server()
                 assert command(local, "pair") == "ok" and command(local, "enable") == "ok"
-                assert status(a) == status(product) == "receiving_only"
+                assert approved(local, a) == status(product) == "receiving_only"
                 assert call(a,"submit_tts_draft",idempotency_key="cross",display_text="synthetic preview")["structuredContent"]["status"] == "accepted"
                 assert json.loads(command(local, "snapshot"))["editor"] == "synthetic preview"
                 assert json.loads(command(product_server, "snapshot"))["editor"] == ""
@@ -210,13 +222,28 @@ def main(preview):
                     os.chdir(previous)
             assert not json.loads(command(server,"snapshot"))["paired"]
             assert command(server, "end") == "ok"
-            # An explicit enable can wait, but expires and never transfers automatically.
+            # An approval request expires and never transfers automatically. Since #31 the
+            # ready signal makes waiting helpers ask at once, so the request is what is timed.
             server = start_server(waiting=180)
             assert command(server, "pair") == "ok" and command(server, "enable") == "ok"
-            assert json.loads(command(server, "snapshot"))["waiting"]
-            time.sleep(0.3)
-            assert not json.loads(command(server, "snapshot"))["waiting"]
-            assert status(a) == "approval_required"
+            assert status(a) == "approval_required" and status(b) == "approval_required"
+            assert json.loads(command(server, "requests"))
+            # Each helper makes at most one signal-driven attempt per second (+0.25 s
+            # jitter) and may follow up once, so a late request can appear about 1.3 s
+            # after enable. The list has to stay empty for longer than that: every
+            # request, late ones included, expires on its own and none is approved.
+            deadline, quiet_since = time.monotonic() + 5, None
+            while time.monotonic() < deadline:
+                leftover = json.loads(command(server, "requests"))
+                if leftover:
+                    quiet_since = None
+                elif quiet_since is None:
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since > 1.5:
+                    break
+                time.sleep(0.05)
+            assert leftover == [] and quiet_since is not None and time.monotonic() - quiet_since > 1.5, leftover
+            assert status(a) == "approval_required" and not json.loads(command(server, "snapshot"))["paired"]
             assert command(server, "end") == "ok"
 
             server = start_server()
@@ -224,7 +251,7 @@ def main(preview):
             assert command(server, "enable") == "ok"
             assert status(other) == "app_unavailable" # same leaf/ID, wrong helper hash
             assert json.loads(command(server, "snapshot"))["waiting"]
-            assert status(a) == "receiving_only" # no profile or instruction read
+            assert approved(server, a) == "receiving_only" # no profile or instruction read
             assert status(b) == "other_agent"
             unselected = command(server, "save-new-instruction")
             assert unselected != "no" and status(a) == "receiving_only"
@@ -316,7 +343,8 @@ def main(preview):
             print("fixed deletion: edited selection clears on deletion, generic draft opens and stale linked draft is refused")
 
             assert command(server, "disable") == "ok"
-            assert status(a) == "approval_required" and call(a,"submit_tts_draft",**plain)["isError"]
+            # Receipt off keeps the approval; the app reports "disabled" (#31 receipt choice).
+            assert status(a) == "disabled" and call(a,"submit_tts_draft",**plain)["isError"]
             assert command(server, "enable") == "ok"
             assert call(a,"submit_tts_draft",**plain)["structuredContent"]["status"] == "duplicate"
             assert command(server, "close-tab 0") == "ok"
@@ -334,7 +362,7 @@ def main(preview):
             assert status(a) == "approval_required"
             assert not json.loads(command(server, "snapshot"))["paired"]
             assert call(a,"submit_tts_draft",**draft)["isError"]
-            assert command(server,"enable") == "ok" and status(a) == "receiving_only"
+            assert command(server,"enable") == "ok" and approved(server, a) == "receiving_only"
             assert call(a,"submit_explanation_draft",**fields)["isError"] # old proof cannot authorize a new instance
             for index in range(6):
                 args = {"idempotency_key":f"cap-{index}","display_text":f"합성 문서 {index}"}
@@ -355,24 +383,35 @@ def main(preview):
                 assert command(server, f"switch-tab {index}") == "ok"
                 snapshot = json.loads(command(server, "snapshot"))
                 assert snapshot["editor"] == f"직접 수정: 합성 문서 {index}" and snapshot["speech"] == "음성 수정: "
-            assert command(server, "disconnect") == "ok"
-            assert status(a) == "approval_required" and status(b) == "approval_required"
+            # Per-app off (#13): `disconnect <id>` stops the app's receipt and keeps its approval;
+            # every session of that app is told "disabled".
+            [record] = json.loads(command(server, "clients"))
+            assert command(server, "disconnect " + record["id"]) == "ok"
+            states = status(a), status(b)
+            assert states == ("disabled", "disabled"), states
+            assert call(a,"submit_tts_draft",**{**draft,"idempotency_key":"while-off"})["isError"]
             assert call(b,"submit_tts_draft",**draft)["isError"]
-            assert not json.loads(command(server,"snapshot"))["paired"]
             assert not json.loads(command(server,"snapshot"))["receiving"]
-            assert command(server, "enable") == "ok" and status(b) == "receiving_only"
-            assert status(a) == "other_agent"
-            stop(b)
-            assert status(a) == "approval_required"
-            assert not json.loads(command(server,"snapshot"))["receiving"]
-            print("fixed disconnect: either helper stays unpaired until explicit approval; second helper can take over, and exit revokes its grant")
+            assert command(server, "resume " + record["id"]) == "ok"
+            states = status(a), status(b)
+            assert states == ("receiving_only", "other_agent"), states
+            assert json.loads(command(server, "requests")) == []
+            # Takeover: when the connected session ends, the app's other session connects
+            # with no new approval and receives.
+            stop(a)
+            assert status(b) == "receiving_only" and json.loads(command(server, "requests")) == []
+            takeover = call(b,"submit_tts_draft",idempotency_key="takeover",display_text="이어받은 세션 대본")
+            assert takeover["structuredContent"]["status"] == "accepted"
+            assert json.loads(command(server,"snapshot"))["receiving"]
+            a, b = b, None  # the remaining session carries on below
+            print("per-app off: both sessions refused and the approval kept; resume restores; the second session takes over when the first ends, without a new approval")
             assert command(server, "end") == "ok"
 
             # Deleting an unrelated profile cannot change an absent or different scope.
             for select_other in (False, True):
                 server = start_server()
                 assert command(server, "pair") == "ok" and command(server, "enable") == "ok"
-                assert status(a) == "receiving_only"
+                assert approved(server, a) == "receiving_only"
                 if select_other:
                     assert command(server, "select-alternate") == "ok"
                     assert call(a,"get_tts_instructions")["structuredContent"]["profile"] == "continue"
@@ -384,19 +423,19 @@ def main(preview):
 
             server = start_server()
             assert command(server, "pair") == "ok" and command(server, "enable") == "ok"
-            assert status(a) == "receiving_only" and command(server, "select") == "ok"
+            assert approved(server, a) == "receiving_only" and command(server, "select") == "ok"
             assert command(server, "delete") == "ok" and status(a) == "receiving_only"
             assert command(server, "end") == "ok"
 
             server = start_server()
             assert command(server, "pair") == "ok" and command(server, "select") == "ok"
             assert command(server, "delete") == "ok"
-            assert command(server, "enable") == "ok" and status(a) == "receiving_only"
+            assert command(server, "enable") == "ok" and approved(server, a) == "receiving_only"
             assert command(server, "end") == "ok"
 
             server = start_server()
             assert command(server, "pair") == "ok" and command(server, "enable") == "ok"
-            assert status(a) == "receiving_only"
+            assert approved(server, a) == "receiving_only"
             for index in range(128):
                 if index and index % 6 == 0:
                     assert command(server, "disable") == "ok" and command(server, "enable") == "ok"

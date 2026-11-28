@@ -46,7 +46,7 @@ enum CodeExplanation { static let noChange = "변경 없음" }
         case "requests":
             let rows = access.approvalRequests.map { request in
                 ["id": request.id.uuidString, "label": request.label, "host": request.host ?? "",
-                 "launcher": request.launcher ?? ""]
+                 "launcher": request.launcher ?? "", "pid": Int(request.helperPID)] as [String: Any]
             }
             report(String(decoding: try! JSONSerialization.data(withJSONObject: rows), as: UTF8.self))
         case "approve", "disconnect", "resume", "forget":

@@ -20,43 +20,25 @@ import subprocess
 import tempfile
 import time
 
-from run_persistent_pairing import BUILD, HERE, IDENTITY, REPO, SOURCES, Server, Session
-
-
-APP_ID = "com.codebasic.tts.fixture.receiver"
+from run_persistent_pairing import BUILD, HERE, REPO, SOURCES, Server, Session
+import fixture_support as fs
+from fixture_support import APP_ID
 
 
 def run(*arguments, env=None):
     subprocess.run(arguments, env=env, check=True, timeout=300)
 
 
-def sign(path, identifier, identity=IDENTITY):
-    run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp=none", "--sign", identity,
-        "--identifier", identifier, path)
-    run("/usr/bin/codesign", "--verify", "--strict", path)
+def sign(path, identifier, certificate=True):
+    # Peer checks and registered hosts pin a certificate leaf; the rest stays ad hoc.
+    fs.sign(path, identifier, certificate=certificate)
 
 
 def build(root):
-    # Recompile only the test fixture with a socket location relative to its cwd.
-    # The relative path also stays below macOS's sockaddr_un path limit.
-    runtime = root / "TTSRuntime.swift"
-    original = (SOURCES / "Core/TTSRuntime.swift").read_text()
-    location = r'"/private/tmp/\(prefix)-\(uid)"'
-    assert original.count(location) == 1
-    product_id = '"com.seongjoo.SelectedTextTTS"'
-    assert original.count(product_id) == 1
-    runtime.write_text(original.replace(location, r'"\(prefix)"').replace(product_id, f'"{APP_ID}"'))
-    sdk = subprocess.check_output(
-        ["/usr/bin/xcrun", "--sdk", "macosx26.5", "--show-sdk-path"], text=True
-    ).strip()
-    env = {
-        "PATH": "/usr/bin:/bin",
-        "HOME": str(root),
-        "TMPDIR": str(root),
-        "SDKROOT": sdk,
-        "CLANG_MODULE_CACHE_PATH": str(BUILD / "module-cache"),
-    }
-    common = [runtime, SOURCES / "App/AgentPeerSigning.swift", SOURCES / "Core/AgentCatalog.swift"]
+    # `-D TTS_FIXTURE_HOME` gives the fixture identity, a home under the root and
+    # sockets relative to its cwd (also below macOS's sockaddr_un path limit).
+    env = fs.compile_env(root, BUILD / "module-cache")
+    common = [SOURCES / "Core/TTSRuntime.swift", SOURCES / "App/AgentPeerSigning.swift", SOURCES / "Core/AgentCatalog.swift"]
     receiver = [
         SOURCES / "App/LocalInstructionSocket.swift",
         SOURCES / "App/AgentSessionController.swift",
@@ -76,7 +58,7 @@ def build(root):
     different_source.write_text(helper_text.replace(version, '"version":"2.0-fixture-other"'))
 
     def swift(output, files, *flags):
-        run("/usr/bin/swiftc", "-framework", "Security", *flags, *common, *files, "-o", root / output, env=env)
+        run("/usr/bin/swiftc", *fs.FLAGS, "-framework", "Security", *flags, *common, *files, "-o", root / output, env=env)
 
     swift("server", receiver, "-lsqlite3")
     sign(root / "server", APP_ID)
@@ -87,7 +69,7 @@ def build(root):
     swift("other-helper", [different_source], "-D", "TTS_AGENT_FIXTURE_KEYS")
     sign(root / "other-helper", helper_id)
     shutil.copy2(helper, root / "adhoc-helper")
-    sign(root / "adhoc-helper", helper_id, "-")
+    sign(root / "adhoc-helper", helper_id, certificate=False)
 
     return build_hosts(root, env)
 
@@ -113,7 +95,7 @@ def build_hosts(root, env):
             plistlib.dump(info, plist)
         # A certificate-signed app is identified by its signature; an ad-hoc signed
         # one cannot be told apart from other apps, so its approval lasts one run.
-        sign(bundle, identifier, IDENTITY if registered else "-")
+        sign(bundle, identifier, certificate=registered)
         hosts[name] = binary
     return hosts
 
@@ -151,14 +133,14 @@ def verify(root, hosts):
     trust = root / "agent-clients.json"
     keys = root / "test-keys"
     keys.mkdir(mode=0o700)
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root)}
+    env = fs.env(root)
     same_name = "same-agent-name"
     sample_a = {"display": "A의 표시 원고\n문장 둘 e\u0301", "speech": "가의 발음용 원고", "title": "A 제목"}
     sample_b = {"display": "B의 표시 원고\n문장 둘 🎧", "speech": "나의 발음용 원고", "title": "B 제목"}
 
     with ExitStack() as resources:
         def app():
-            server = Server(root, env, "codebasic-tts-mcp", trust, database=database)
+            server = Server(root, env, "codebasic-tts-mcp-" + str(os.getuid()), trust, database=database)
             resources.callback(server.end)
             assert server("pair") == "ok" and server("configure") == "ok"
             return server
@@ -355,11 +337,11 @@ def verify_auto_connect(root, hosts):
     trust = root / "auto-agent-clients.json"
     keys = root / "auto-keys"
     keys.mkdir(mode=0o700)
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root)}
+    env = fs.env(root)
 
     with ExitStack() as resources:
         def app(trust_file=trust):
-            server = Server(root, env, "codebasic-tts-mcp", trust_file, database=database)
+            server = Server(root, env, "codebasic-tts-mcp-" + str(os.getuid()), trust_file, database=database)
             resources.callback(server.end)
             assert server("pair") == "ok" and server("configure") == "ok"
             return server
