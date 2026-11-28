@@ -434,11 +434,28 @@ import Foundation
         theirs.revoked = (0..<2000).map { String(format: "b%063d", $0) }
         try AgentTrustStore.writePrivately(JSONEncoder().encode(theirs), mergeURL)
         merging.adoptDisk()
-        precondition(merging.clients.isEmpty && !merging.hasUnsavedDenials && !merging.changedOnDisk)
+        // What did not fit on disk stays revoked here and pending.
+        precondition(merging.clients.isEmpty && merging.hasUnsavedDenials && !merging.changedOnDisk)
+        precondition(merging.lookup(keyID: String(format: "a%063d", 0), host: hostA) == .revoked)
+        // A second backup taken earlier, with K's row and none of these, still
+        // does not bring K back in this run or after a restart.
+        var earlier = theirs
+        earlier.revoked = (0..<2000).map { String(format: "c%063d", $0) }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(earlier), mergeURL)
+        merging.adoptDisk()
+        precondition(merging.clients.isEmpty && merging.lookup(keyID: mergeApp.keyID, host: hostA) == .revoked)
+        precondition(AgentTrustStore(url: mergeURL).lookup(keyID: mergeApp.keyID, host: hostA) == .revoked)
+        precondition(AgentTrustStore(url: mergeURL).clients.isEmpty)
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(theirs), mergeURL)
+        merging.adoptDisk()
         let mergedAgain = AgentTrustStore(url: mergeURL)
         precondition(mergedAgain.clients.isEmpty && mergedAgain.lookup(keyID: mergeApp.keyID, host: hostA) == .revoked)
         for keyID in theirs.revoked { precondition(mergedAgain.lookup(keyID: keyID, host: hostA) == .revoked) }
-        precondition(mergedAgain.file.revoked.contains(String(format: "a%063d", 1998)))
+        for prefix in ["a", "b", "c"] {
+            precondition(merging.lookup(keyID: String(format: "\(prefix)%063d", 0), host: hostA) == .revoked)
+        }
+        let mergedBytes = try Data(contentsOf: mergeURL)
+        precondition(mergedBytes.count <= AgentTrustStore.maxFileBytes)
 
         // Reconnect policy shared with the helper.
         precondition(AgentReconnect.next(after: "receiving_only", attempt: 3) == .done)

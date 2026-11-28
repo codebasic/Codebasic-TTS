@@ -114,6 +114,7 @@ final class AgentTrustStore {
         switch Self.readDisk(url) {
         case .loaded(let loaded, let stamp):
             file = loaded
+            onDisk = loaded
             loadedExisting = true
             diskStamp = stamp
         case .missing:
@@ -165,6 +166,7 @@ final class AgentTrustStore {
         readFailed = false
         closedByDisk = false
         diskStamp = stamp
+        onDisk = loaded
         needsAdopt = false
         // Revocations are never undone (a revoked key cannot be approved again),
         // so every revocation this run knows is kept, also over a restored older
@@ -177,15 +179,6 @@ final class AgentTrustStore {
         }
         var merged = loaded
         for denial in pending { Self.apply(denial, to: &merged) }
-        if Self.encodedSize(merged) > Self.maxFileBytes {
-            // Two histories each under the limit may not fit together. Keep every
-            // revocation that removes a row of the file read (those apps would
-            // otherwise connect), then the file's own, then the newest others.
-            // What does not fit is no longer pending, so the merge is written.
-            merged.revoked = Self.fitting(merged, mustKeep: Set(loaded.clients.map(\.keyID)), fileOwn: loaded.revoked)
-            let kept = Set(merged.revoked)
-            pending.removeAll { if case .revoke(let keyID) = $0 { return !kept.contains(keyID) }; return false }
-        }
         guard merged != loaded else {
             // The file already says what the user asked for (or nothing is
             // pending), except one app's off for a row it does not have: that
@@ -208,31 +201,40 @@ final class AgentTrustStore {
         (try? JSONEncoder().encode(file))?.count ?? Int.max
     }
 
-    /// The revocations of `file` that fit under the read limit, in their order.
-    private static func fitting(_ file: File, mustKeep: Set<String>, fileOwn: [String]) -> [String] {
-        let own = Set(fileOwn)
-        let required = file.revoked.filter { mustKeep.contains($0) }
-        let fromFile = file.revoked.filter { own.contains($0) && !mustKeep.contains($0) }
-        let others = file.revoked.filter { !own.contains($0) && !mustKeep.contains($0) }.reversed()
-        var empty = file
-        empty.revoked = []
-        var size = encodedSize(empty)
-        var kept = Set<String>()
-        for keyID in required + fromFile + others {
-            // Each entry adds its quoted bytes and a comma.
+    /// What is written when `file` would pass the read limit: every revocation
+    /// that removes a row of the file last read (that app would connect again),
+    /// every revocation that file already holds, then the newest others that fit.
+    /// Nil when even the first two do not fit. Memory keeps all of them either way.
+    private static func fitting(_ file: File, onDisk: File?) -> File? {
+        let rows = Set((onDisk?.clients ?? []).map(\.keyID))
+        let own = Set(onDisk?.revoked ?? [])
+        let required = file.revoked.filter { rows.contains($0) || own.contains($0) }
+        // Newest first, so the oldest are the first left out.
+        var others = Array(file.revoked.filter { !rows.contains($0) && !own.contains($0) }.reversed())
+        var fitted = file
+        func build() -> [String] {
+            let kept = Set(required).union(others)
+            return file.revoked.filter { kept.contains($0) }
+        }
+        fitted.revoked = required
+        guard encodedSize(fitted) <= maxFileBytes else { return nil }
+        // Each entry adds its quoted bytes and a comma; trim to that estimate,
+        // then drop the oldest others until the exact size fits.
+        var budget = maxFileBytes - encodedSize(fitted)
+        var count = 0
+        for keyID in others {
             let cost = keyID.utf8.count + 3
-            guard mustKeep.contains(keyID) || size + cost <= maxFileBytes - 64 else { continue }
-            size += cost
-            kept.insert(keyID)
+            guard cost <= budget else { break }
+            budget -= cost
+            count += 1
         }
-        var result = file.revoked.filter { kept.contains($0) }
-        var check = file
-        check.revoked = result
-        while encodedSize(check) > maxFileBytes, let drop = result.lastIndex(where: { !mustKeep.contains($0) }) {
-            result.remove(at: drop)
-            check.revoked = result
+        others = Array(others.prefix(count))
+        fitted.revoked = build()
+        while encodedSize(fitted) > maxFileBytes, !others.isEmpty {
+            others.removeLast()
+            fitted.revoked = build()
         }
-        return result
+        return fitted
     }
 
     private func close(failed: Bool) {
@@ -453,8 +455,26 @@ final class AgentTrustStore {
             needsAdopt = true
             return false
         }
-        // Never replace the file with one that could not be read back.
-        guard let bytes = try? JSONEncoder().encode(next), bytes.count <= Self.maxFileBytes,
+        // Never replace the file with one that could not be read back. Past the
+        // limit only the most important revocations are written; the rest stay in
+        // effect here and pending.
+        var toWrite = next
+        if Self.encodedSize(next) > Self.maxFileBytes {
+            guard let fitted = Self.fitting(next, onDisk: onDisk) else {
+                if !pending.isEmpty { needsAdopt = true }
+                return false
+            }
+            toWrite = fitted
+            if toWrite == onDisk, diskStamp != nil, Self.stamp(url) == diskStamp {
+                // Nothing more fits: the file already holds all it can.
+                file = next
+                needsAdopt = false
+                lastCommitSeen = true
+                if !recreated { pending.removeAll { Self.holds(toWrite, $0) } }
+                return true
+            }
+        }
+        guard let bytes = try? JSONEncoder().encode(toWrite), bytes.count <= Self.maxFileBytes,
               (try? write(bytes, url)) != nil else {
             if !pending.isEmpty { needsAdopt = true }
             return false
@@ -465,16 +485,20 @@ final class AgentTrustStore {
         // Remember the file only if it is what was just written. Otherwise (another
         // writer got in between, or it is gone) the next check reads it again and
         // the user's denials are applied to it once more.
-        if case .loaded(let disk, let stamp) = Self.readDisk(url), disk == next {
+        if case .loaded(let disk, let stamp) = Self.readDisk(url), disk == toWrite {
             diskStamp = stamp
+            onDisk = disk
             needsAdopt = false
             lastCommitSeen = true
-            if !recreated { pending.removeAll { Self.holds(next, $0) } }
+            if !recreated { pending.removeAll { Self.holds(toWrite, $0) } }
         } else {
             needsAdopt = true
         }
         return true
     }
+
+    /// The file as this instance last read or wrote it.
+    private var onDisk: File?
 
     /// The last write was read back unchanged.
     private var lastCommitSeen = false
