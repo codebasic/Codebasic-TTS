@@ -345,8 +345,8 @@ import Foundation
         }
 
         // A standby that remembers older revocations takes over a file holding
-        // newer ones: the merge keeps both, the file's own entries count as the
-        // newest, and the next revocation does not push them out.
+        // newer ones: the merge keeps every entry once (nothing is ever trimmed, so
+        // their order does not matter), and the next revocation is added to them.
         let takeoverURL = directory.appendingPathComponent("takeover.json")
         var olderList = AgentTrustStore.File()
         olderList.revoked = (0..<64).map { "older-\($0)" }
@@ -355,10 +355,12 @@ import Foundation
         var newerList = AgentTrustStore.File()
         newerList.revoked = (0..<64).map { "newer-\($0)" }
         try AgentTrustStore.writePrivately(JSONEncoder().encode(newerList), takeoverURL)
+        let bothLists = Set(olderList.revoked + newerList.revoked)
         rememberer.adoptDisk(writeBack: false)
-        precondition(rememberer.file.revoked == olderList.revoked + newerList.revoked)
+        precondition(Set(rememberer.file.revoked) == bothLists && rememberer.file.revoked.count == bothLists.count)
         rememberer.adoptDisk()
-        precondition(!rememberer.hasUnsavedDenials && rememberer.file.revoked == olderList.revoked + newerList.revoked)
+        precondition(!rememberer.hasUnsavedDenials && Set(rememberer.file.revoked) == bothLists
+                     && rememberer.file.revoked.count == bothLists.count)
         precondition(rememberer.forget(keyID: "latest"))
         let takenOver = AgentTrustStore(url: takeoverURL)
         for keyID in olderList.revoked + newerList.revoked + ["latest"] {
