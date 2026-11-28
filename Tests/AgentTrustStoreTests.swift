@@ -90,14 +90,79 @@ import Foundation
         let freshBytes = try Data(contentsOf: freshURL)
         onBadFile.adoptDisk()
         precondition(onBadFile.clients.isEmpty && onBadFile.receiptChoice == .off && !onBadFile.autoReceive)
-        // Nothing is written over a file that could not be read, and it is
-        // adopted again once it can be.
-        precondition(!onBadFile.setAutoReceive(true) && !onBadFile.changedOnDisk)
+        // Nothing is written over a file that could not be read by itself, and it
+        // is adopted again once it can be.
+        precondition(onBadFile.readFailed && !onBadFile.setAutoReceive(true, byUser: false) && !onBadFile.changedOnDisk)
         let bytesAfterRefusal = try Data(contentsOf: freshURL)
         precondition(bytesAfterRefusal == freshBytes)
         precondition(chmod(freshURL.path, 0o600) == 0 && onBadFile.changedOnDisk)
         onBadFile.adoptDisk()
         precondition(onBadFile.autoReceive && onBadFile.receiptChoice == .auto && !onBadFile.changedOnDisk)
+        // A user's off while the file cannot be read replaces it and sticks.
+        precondition(chmod(freshURL.path, 0o644) == 0)
+        onBadFile.adoptDisk()
+        precondition(onBadFile.readFailed && onBadFile.setAutoReceive(false) && !onBadFile.readFailed)
+        let afterUserOff = AgentTrustStore(url: freshURL)
+        precondition(afterUserOff.receiptChoice == .off && !afterUserOff.autoReceive && !afterUserOff.readFailed)
+        // A corrupt file at launch is no trust; only the user's change replaces it.
+        let corruptURL = directory.appendingPathComponent("corrupt.json")
+        try AgentTrustStore.writePrivately(Data("{".utf8), corruptURL)
+        let corrupt = AgentTrustStore(url: corruptURL)
+        precondition(corrupt.readFailed && corrupt.receiptChoice == .off && !corrupt.setAutoReceive(true, byUser: false))
+        precondition(corrupt.setAutoReceive(true) && !corrupt.readFailed && AgentTrustStore(url: corruptURL).autoReceive)
+
+        // An older version's stale "on" does not undo the user's off here.
+        let oldURL = directory.appendingPathComponent("old-writer.json")
+        let newer = AgentTrustStore(url: oldURL)
+        precondition(newer.setAutoReceive(true) && newer.setAutoReceive(false))
+        try AgentTrustStore.writePrivately(Data(#"{"version":1,"autoReceive":true,"clients":[],"revoked":[]}"#.utf8), oldURL)
+        precondition(newer.changedOnDisk)
+        newer.adoptDisk()
+        precondition(!newer.autoReceive && newer.receiptChoice == .off && !newer.changedOnDisk)
+        precondition(AgentTrustStore(url: oldURL).receiptChoice == .off)
+
+        // With a full revoked list on disk, this instance's revocations are kept.
+        let fullURL = directory.appendingPathComponent("full.json")
+        let full = AgentTrustStore(url: fullURL)
+        let kept = try full.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "K", host: hostA)
+        let fullCopy = try Data(contentsOf: fullURL)
+        precondition(full.forget(kept.id))
+        var older = try JSONDecoder().decode(AgentTrustStore.File.self, from: fullCopy)
+        older.revoked = (0..<AgentTrustStore.maxRevoked).map { "old-\($0)" }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(older), fullURL)
+        full.adoptDisk()
+        precondition(full.lookup(keyID: kept.keyID, host: hostA) == .revoked && full.clients.isEmpty)
+        let fullAgain = AgentTrustStore(url: fullURL)
+        precondition(fullAgain.lookup(keyID: kept.keyID, host: hostA) == .revoked)
+        precondition(fullAgain.file.revoked.count == AgentTrustStore.maxRevoked && !fullAgain.file.revoked.contains("old-0"))
+
+        // A failed write-back is tried again at the next check; an unsaved denial
+        // that meets an unreadable file is applied against what was held before.
+        var writable = true
+        let flakyURL = directory.appendingPathComponent("flaky.json")
+        let flaky = AgentTrustStore(url: flakyURL, write: { bytes, url in
+            guard writable else { throw POSIXError(.EIO) }
+            try AgentTrustStore.writePrivately(bytes, url)
+        })
+        let stay = try flaky.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "S", host: hostA)
+        let gone = try flaky.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "G", host: hostB)
+        precondition(flaky.setAutoReceive(true))
+        let flakyCopy = try Data(contentsOf: flakyURL)
+        writable = false
+        precondition(!flaky.forget(gone.id) && !flaky.setAutoReceive(false))
+        try AgentTrustStore.writePrivately(flakyCopy, flakyURL)
+        flaky.adoptDisk()
+        precondition(flaky.changedOnDisk && flaky.clients.map(\.id) == [stay.id] && !flaky.autoReceive)
+        precondition(chmod(flakyURL.path, 0o644) == 0)
+        flaky.adoptDisk()
+        precondition(flaky.readFailed && flaky.clients.isEmpty)
+        precondition(chmod(flakyURL.path, 0o600) == 0)
+        writable = true
+        flaky.adoptDisk()
+        precondition(!flaky.readFailed && flaky.clients.map(\.id) == [stay.id] && !flaky.autoReceive && !flaky.changedOnDisk)
+        let flakyAgain = AgentTrustStore(url: flakyURL)
+        precondition(flakyAgain.clients.map(\.id) == [stay.id] && !flakyAgain.autoReceive)
+        precondition(flakyAgain.lookup(keyID: gone.keyID, host: hostB) == .revoked)
 
         // Reconnect policy shared with the helper.
         precondition(AgentReconnect.next(after: "receiving_only", attempt: 3) == .done)

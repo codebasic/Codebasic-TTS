@@ -188,9 +188,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let access = appState.agentAccess
         if let session = CGSessionCopyCurrentDictionary() as? [String: Any],
            (session["CGSSessionScreenIsLocked"] as? Bool) == true { access.setLocked(true, reason: "screen") }
-        // Launched while another user has the console (fast user switching).
+        // Launched while another user has the console (fast user switching). The
+        // SDK's kCGSessionOnConsoleKey names the string "kCGSSessionOnConsoleKey".
         if let session = CGSessionCopyCurrentDictionary() as? [String: Any],
-           (session["kCGSessionOnConsoleKey"] as? Bool) == false { access.setLocked(true, reason: "session") }
+           (session["kCGSSessionOnConsoleKey"] as? Bool) == false { access.setLocked(true, reason: "session") }
         let distributed = DistributedNotificationCenter.default()
         for (name, value) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
             distributed.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { _ in

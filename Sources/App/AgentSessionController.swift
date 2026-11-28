@@ -159,6 +159,8 @@ import Security
     /// user turns receipt on or off.
     @Published private(set) var legacyReceiptOff = false
     @Published private(set) var pairingActive = false
+    /// The approvals file exists but cannot be read; nothing is trusted.
+    var policyUnreadable: Bool { trust.readFailed }
     /// The Agent tab is selected and its window is on screen.
     @Published private(set) var presenceOpen = false
     /// The tab has been open for a while and no helper has shown up.
@@ -392,9 +394,9 @@ import Security
         dropIfGone()
         if locked { return ["status": "locked"] }
         if blockedPeers.contains(peer) { return ["status": "revoked"] }
-        if let binding = binding(for: peer) { return bound(binding) }
         adoptIfChanged()
         if blockedPeers.contains(peer) { return ["status": "revoked"] }
+        if let binding = binding(for: peer) { return bound(binding) }
         let lookup = trust.lookup(keyID: claim.keyID, host: claim.host ?? "")
         let outcome: [String: String]
         switch lookup {
@@ -793,6 +795,7 @@ import Security
     /// Adopts what the previous socket holder saved: a revoked or forgotten app
     /// loses any live lease, and receipt turned off there stays off here.
     private func adoptStoreAfterTakeover() {
+        let wasFailed = trust.readFailed
         trust.adoptDisk()
         let wasOn = autoReceive
         trusted = trust.clients
@@ -802,7 +805,9 @@ import Security
         for (client, binding) in Array(bindings) where binding.pair.persistent {
             guard let record = trust.clients.first(where: { $0.id == client }),
                   record.keyID == binding.pair.keyID else {
-                block(binding.pair.peer)
+                // An unreadable file is not a revocation: the helper may connect
+                // again once the file can be read.
+                if !trust.readFailed { block(binding.pair.peer) }
                 dropBinding(client, keepSelection: false)
                 continue
             }
@@ -822,6 +827,7 @@ import Security
             for binding in bindings.values { _ = activateReceive(binding) }
         }
         refreshConnections()
+        if wasFailed, !trust.readFailed { postReady("policy_readable") }
     }
 
     /// Wakes every live helper of this app. Only sent when a helper could

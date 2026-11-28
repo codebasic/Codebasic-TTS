@@ -250,6 +250,10 @@ struct ExplainWorkspace: View {
                 Button("다시 시도") { access.retryPairing() }.controlSize(.small)
             }
             .font(.caption)
+        } else if access.policyUnreadable {
+            Label("저장된 승인 파일을 읽을 수 없어 모든 앱 연결을 끊고 받기를 껐습니다. 파일이 다시 읽히면 그대로 이어지고, 지금 받기를 켜거나 앱을 승인하면 새 설정으로 바꿉니다.",
+                  systemImage: "exclamationmark.triangle")
+                .font(.caption).foregroundStyle(.secondary)
         } else if access.legacyReceiptOff, !access.autoReceive {
             Label("이전 버전에서 전체 받기가 꺼진 채 저장되어 자동으로 켜지 않았습니다. 켜면 이후에는 이 탭을 열 때 승인한 앱이 자동으로 연결됩니다.",
                   systemImage: "info.circle")
