@@ -74,16 +74,18 @@ final class AgentTrustStore {
     /// The file existed and was ours when the app started.
     private let loadedExisting: Bool
     private var diskStamp: [Int64]?
+    /// The file exists but could not be read; nothing is written over it.
+    private var failedClosed = false
 
     init(url: URL, now: @escaping () -> Date = Date.init,
          write: @escaping (Data, URL) throws -> Void = AgentTrustStore.writePrivately) {
         self.url = url
         self.now = now
         self.write = write
-        if let loaded = Self.read(url) {
+        if let (loaded, stamp) = Self.readStamped(url) {
             file = loaded
             loadedExisting = true
-            diskStamp = Self.stamp(url)
+            diskStamp = stamp
         } else {
             file = File()
             loadedExisting = false
@@ -101,42 +103,48 @@ final class AgentTrustStore {
     /// instance knew approvals: nothing is trusted and receipt is off. Keys this
     /// instance revoked stay revoked, and an unsaved denial is kept on top.
     func adoptDisk() {
-        defer { diskStamp = Self.stamp(url) }
-        if let loaded = Self.read(url) {
+        if let (loaded, stamp) = Self.readStamped(url) {
+            failedClosed = false
+            let hadDenial = hasUnsavedDenial
             // A key this instance revoked stays revoked, even if an older writer
-            // saved a list that predates the revocation.
+            // saved a list that predates the revocation. When the list is full,
+            // the oldest entries go first and the disk's (newer) ones are kept.
             var merged = loaded
             let localOnly = file.revoked.filter { !loaded.revoked.contains($0) }
-            merged.revoked = loaded.revoked + localOnly
+            merged.revoked = localOnly + loaded.revoked
             if merged.revoked.count > Self.maxRevoked { merged.revoked.removeFirst(merged.revoked.count - Self.maxRevoked) }
             merged.clients.removeAll { merged.revoked.contains($0.keyID) || file.revoked.contains($0.keyID) }
-            guard hasUnsavedDenial else {
-                file = merged
-                // Write the tombstones back so the older writer's list does not stand.
-                if !localOnly.isEmpty { _ = commit(merged) }
-                return
+            if hadDenial {
+                // This instance's unsaved denial stays on top of what is on disk.
+                merged.clients = merged.clients.compactMap { disk in
+                    guard let mine = file.clients.first(where: { $0.id == disk.id }) else { return nil }
+                    var client = disk
+                    client.receivesDrafts = disk.receiptEnabled && mine.receiptEnabled
+                    return client
+                }
+                merged.autoReceive = loaded.autoReceive && file.autoReceive
+                if !file.autoReceive { merged.receiptChoice = .off }
             }
-            merged.clients = merged.clients.compactMap { disk in
-                guard !merged.revoked.contains(disk.keyID),
-                      let mine = file.clients.first(where: { $0.id == disk.id }) else { return nil }
-                var client = disk
-                client.receivesDrafts = disk.receiptEnabled && mine.receiptEnabled
-                return client
-            }
-            merged.autoReceive = loaded.autoReceive && file.autoReceive
-            if !file.autoReceive { merged.receiptChoice = .off }
             file = merged
+            diskStamp = stamp
+            // Write tombstones and denials back so the other writer's list does
+            // not stand; if that fails, keep them pending in memory.
+            if !localOnly.isEmpty || hadDenial, !commit(merged) { hasUnsavedDenial = true }
             return
         }
+        let now = Self.stamp(url)
         var meta = stat()
         let missing = lstat(url.path, &meta) != 0 && errno == ENOENT
+        defer { diskStamp = now }
         // A first launch that never had a file keeps its in-memory choice.
         guard !missing || loadedExisting || diskStamp != nil || !file.clients.isEmpty else { return }
         var closed = File()
         closed.receiptChoice = .off
         closed.revoked = file.revoked
         file = closed
-        hasUnsavedDenial = true
+        // An unreadable file is not overwritten with this empty list; it is
+        // adopted again once it can be read (its mode or content changes).
+        failedClosed = !missing
     }
 
     /// The file is not what this instance last read or wrote.
@@ -145,7 +153,13 @@ final class AgentTrustStore {
     private static func stamp(_ url: URL) -> [Int64]? {
         var meta = stat()
         guard lstat(url.path, &meta) == 0 else { return nil }
-        return [Int64(meta.st_ino), Int64(meta.st_mtimespec.tv_sec), Int64(meta.st_mtimespec.tv_nsec), Int64(meta.st_size)]
+        return stamp(meta)
+    }
+
+    /// Identity, content time, metadata time (covers mode changes), mode and size.
+    private static func stamp(_ meta: stat) -> [Int64] {
+        [Int64(meta.st_ino), Int64(meta.st_mtimespec.tv_sec), Int64(meta.st_mtimespec.tv_nsec),
+         Int64(meta.st_ctimespec.tv_sec), Int64(meta.st_ctimespec.tv_nsec), Int64(meta.st_mode), Int64(meta.st_size)]
     }
 
     var clients: [AgentTrustedClient] { file.clients }
@@ -247,6 +261,7 @@ final class AgentTrustStore {
     }
 
     private func commit(_ next: File) -> Bool {
+        guard !failedClosed else { return false }
         guard let bytes = try? JSONEncoder().encode(next), (try? write(bytes, url)) != nil else { return false }
         file = next
         hasUnsavedDenial = false
@@ -254,7 +269,8 @@ final class AgentTrustStore {
         return true
     }
 
-    private static func read(_ url: URL) -> File? {
+    /// The stamp comes from the same open file that was read.
+    private static func readStamped(_ url: URL) -> (File, [Int64])? {
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         let reader = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -270,7 +286,7 @@ final class AgentTrustStore {
               Set(loaded.clients.map(\.id)).count == loaded.clients.count else { return nil }
         let registeredHosts = loaded.clients.map(\.host).filter { $0.hasPrefix(AgentPairing.registeredHostPrefix) }
         guard Set(registeredHosts).count == registeredHosts.count else { return nil }
-        return loaded
+        return (loaded, stamp(meta))
     }
 
     static func writePrivately(_ bytes: Data, _ destination: URL) throws {

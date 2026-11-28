@@ -155,7 +155,8 @@ import Security
     /// `off` only after the user turned receipt off; opening the Agent tab then
     /// leaves it off.
     @Published private(set) var receiptChoice: AgentReceiptChoice = .auto
-    /// Receipt was saved as off by a version that could not tell why. Shown once.
+    /// Receipt was saved as off by a version that could not tell why. Shown until the
+    /// user turns receipt on or off.
     @Published private(set) var legacyReceiptOff = false
     @Published private(set) var pairingActive = false
     /// The Agent tab is selected and its window is on screen.
@@ -348,6 +349,9 @@ import Security
 
     private func connectionStatus(for peer: LocalInstructionPeer) -> [String: String] {
         dropIfGone()
+        // A bound helper asks for status before each receive or share, so an
+        // approval or receipt change saved by another writer applies here.
+        adoptIfChanged()
         if locked { return ["status": "locked"] }
         if blockedPeers.contains(peer) { return ["status": "revoked"] }
         guard let binding = binding(for: peer) else { return ["status": "identify"] }

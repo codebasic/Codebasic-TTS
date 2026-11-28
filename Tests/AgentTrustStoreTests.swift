@@ -79,13 +79,24 @@ import Foundation
         standby.adoptDisk()
         precondition(standby.clients.isEmpty && standby.lookup(keyID: readd.keyID, host: hostB) == .revoked)
         precondition(AgentTrustStore(url: sharedURL).lookup(keyID: readd.keyID, host: hostB) == .revoked)
+        let lastClient = try standby.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "C", host: hostA)
+        precondition(standby.clients.map(\.id) == [lastClient.id])
         precondition(unlink(sharedURL.path) == 0 && standby.changedOnDisk)
         standby.adoptDisk()
         precondition(standby.clients.isEmpty && standby.receiptChoice == .off && !standby.autoReceive)
         precondition(standby.lookup(keyID: AgentPairingProof.keyID(sharedKey)!, host: hostA) == .revoked)
         precondition(chmod(directory.appendingPathComponent("fresh.json").path, 0o644) == 0)
+        let freshURL = directory.appendingPathComponent("fresh.json")
+        let freshBytes = try Data(contentsOf: freshURL)
         onBadFile.adoptDisk()
         precondition(onBadFile.clients.isEmpty && onBadFile.receiptChoice == .off && !onBadFile.autoReceive)
+        // Nothing is written over a file that could not be read, and it is
+        // adopted again once it can be.
+        precondition(!onBadFile.setAutoReceive(true) && !onBadFile.changedOnDisk)
+        precondition(try Data(contentsOf: freshURL) == freshBytes)
+        precondition(chmod(freshURL.path, 0o600) == 0 && onBadFile.changedOnDisk)
+        onBadFile.adoptDisk()
+        precondition(onBadFile.autoReceive && onBadFile.receiptChoice == .auto && !onBadFile.changedOnDisk)
 
         // Reconnect policy shared with the helper.
         precondition(AgentReconnect.next(after: "receiving_only", attempt: 3) == .done)
