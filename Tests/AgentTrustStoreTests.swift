@@ -93,7 +93,8 @@ import Foundation
         // Nothing is written over a file that could not be read, and it is
         // adopted again once it can be.
         precondition(!onBadFile.setAutoReceive(true) && !onBadFile.changedOnDisk)
-        precondition(try Data(contentsOf: freshURL) == freshBytes)
+        let bytesAfterRefusal = try Data(contentsOf: freshURL)
+        precondition(bytesAfterRefusal == freshBytes)
         precondition(chmod(freshURL.path, 0o600) == 0 && onBadFile.changedOnDisk)
         onBadFile.adoptDisk()
         precondition(onBadFile.autoReceive && onBadFile.receiptChoice == .auto && !onBadFile.changedOnDisk)
