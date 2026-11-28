@@ -115,6 +115,7 @@ final class AgentTrustStore {
         case .loaded(let loaded, let stamp):
             file = loaded
             onDisk = loaded
+            lastGood = loaded
             loadedExisting = true
             diskStamp = stamp
         case .missing:
@@ -169,6 +170,7 @@ final class AgentTrustStore {
         closedByDisk = false
         diskStamp = stamp
         onDisk = loaded
+        lastGood = loaded
         needsAdopt = false
         // Revocations are never undone (a revoked key cannot be approved again),
         // so every revocation this run knows is kept, also over a restored older
@@ -462,7 +464,7 @@ final class AgentTrustStore {
         // effect here and pending.
         var toWrite = next
         if Self.encodedSize(next) > Self.maxFileBytes {
-            guard let fitted = Self.fitting(next, onDisk: onDisk) else {
+            guard let fitted = Self.fitting(next, onDisk: lastGood) else {
                 if !pending.isEmpty { needsAdopt = true }
                 return false
             }
@@ -490,6 +492,7 @@ final class AgentTrustStore {
         if case .loaded(let disk, let stamp) = Self.readDisk(url), disk == toWrite {
             diskStamp = stamp
             onDisk = disk
+            lastGood = disk
             needsAdopt = false
             lastCommitSeen = true
             if !recreated { pending.removeAll { Self.holds(toWrite, $0) } }
@@ -501,6 +504,9 @@ final class AgentTrustStore {
 
     /// The file as this instance last read or wrote it.
     private var onDisk: File?
+    /// The last file read or written intact, kept while the file is missing or
+    /// unreadable: what it held is still what the fit keeps first.
+    private var lastGood: File?
 
     /// The last write was read back unchanged.
     private var lastCommitSeen = false

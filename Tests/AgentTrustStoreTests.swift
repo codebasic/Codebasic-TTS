@@ -426,6 +426,12 @@ import Foundation
         precondition(atLimit.setAutoReceive(true) && !atLimit.readFailed && atLimit.autoReceive)
         let replaced = AgentTrustStore(url: limitURL)
         precondition(!replaced.readFailed && replaced.autoReceive)
+        // Replacing it keeps every revocation the last readable file held (the
+        // oldest too); only what never fit is left out, and it stays pending.
+        for keyID in nearLimit + (1...overflow).map({ String(format: "x%063d", $0) }) {
+            precondition(replaced.lookup(keyID: keyID, host: hostA) == .revoked)
+        }
+        precondition(atLimit.hasUnsavedDenials)
 
         // Two histories that each fit but not together: this instance knows 2,000
         // revocations ending with K, and a restored backup holds 2,000 others plus
