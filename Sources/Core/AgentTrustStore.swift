@@ -169,7 +169,8 @@ final class AgentTrustStore {
             // The file already says what the user asked for, except one app's off
             // for a row it does not have: that stays for when the row comes back.
             file = loaded
-            pending.removeAll { Self.holds(loaded, $0) }
+            // A file this run re-created never settles pending denials.
+            if !recreated { pending.removeAll { Self.holds(loaded, $0) } }
             return
         }
         file = merged
