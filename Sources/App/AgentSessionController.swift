@@ -506,6 +506,9 @@ import Security
                 } catch {
                     status = "이 에이전트의 승인을 저장하지 못했습니다. 기억한 연결과 저장 공간을 확인하세요."
                     Log.agent.error("[AGENT-CONN] approve host=\(host, privacy: .public) result=store_failed error=\(String(describing: error), privacy: .public)")
+                    // A replaced key stays revoked even though the new one was not
+                    // saved: its live lease and share end now.
+                    adoptStoreAfterTakeover()
                     return false
                 }
             }

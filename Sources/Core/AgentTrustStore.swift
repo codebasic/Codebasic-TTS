@@ -220,10 +220,9 @@ final class AgentTrustStore {
         next.autoReceive = value
         next.receiptChoice = choice
         guard value else { return deny(next, .receiptOff) }
-        guard commit(next, byUser: byUser) else { return false }
-        // An on seen in the file supersedes an off that was never saved; an on
-        // that is not seen there does not.
-        if byUser, lastCommitSeen { pending.removeAll { $0 == .receiptOff } }
+        guard grant(next, byUser: byUser) else { return false }
+        // An on seen in the file supersedes an off that was never saved.
+        if byUser { pending.removeAll { $0 == .receiptOff } }
         return true
     }
 
@@ -262,7 +261,7 @@ final class AgentTrustStore {
             next.clients.append(client)
         }
         if let replaced, !pending.contains(.revoke(replaced)) { pending.append(.revoke(replaced)) }
-        guard commit(next, byUser: false) else {
+        guard grant(next, byUser: false) else {
             // The new key is not approved, but the replaced one stays revoked.
             if let replaced {
                 Self.apply(.revoke(replaced), to: &file)
@@ -289,8 +288,8 @@ final class AgentTrustStore {
         var next = file
         next.clients[index].receivesDrafts = enabled
         guard enabled else { return deny(next, .appReceiptOff(id)) }
-        guard commit(next, byUser: false) else { return false }
-        if lastCommitSeen { pending.removeAll { $0 == .appReceiptOff(id) } }
+        guard grant(next, byUser: false) else { return false }
+        pending.removeAll { $0 == .appReceiptOff(id) }
         return true
     }
 
@@ -365,8 +364,23 @@ final class AgentTrustStore {
 
     /// Nothing is written over a file that could not be read, except a user's
     /// turning receipt on, which replaces it with a new list.
+    /// Something that opens a connection counts only once the file is read back
+    /// holding it; otherwise the file is read again (with pending denials applied
+    /// on top) and the grant is refused.
+    private func grant(_ next: File, byUser: Bool) -> Bool {
+        guard commit(next, byUser: byUser) else { return false }
+        guard lastCommitSeen else {
+            adoptDisk()
+            return false
+        }
+        return true
+    }
+
     private func commit(_ next: File, byUser: Bool) -> Bool {
         lastCommitSeen = false
+        // A file written where the last one vanished may be replaced by the
+        // original again, so pending denials are not settled by it.
+        let replacingMissing = closedByDisk && !readFailed
         guard !readFailed || byUser else {
             needsAdopt = true
             return false
@@ -385,7 +399,7 @@ final class AgentTrustStore {
             diskStamp = stamp
             needsAdopt = false
             lastCommitSeen = true
-            pending.removeAll { Self.holds(next, $0) }
+            if !replacingMissing { pending.removeAll { Self.holds(next, $0) } }
         } else {
             needsAdopt = true
         }
