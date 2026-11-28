@@ -145,6 +145,8 @@ final class AgentTrustStore {
         let known = file.revoked
         let disk = Self.readDisk(url)
         guard case .loaded(let loaded, let stamp) = disk else {
+            // What was last read is no longer what the file holds.
+            onDisk = nil
             if case .unreadable(let stamp) = disk {
                 diskStamp = stamp
                 needsAdopt = stamp == nil
@@ -465,7 +467,7 @@ final class AgentTrustStore {
                 return false
             }
             toWrite = fitted
-            if toWrite == onDisk, diskStamp != nil, Self.stamp(url) == diskStamp {
+            if !readFailed, !closedByDisk, toWrite == onDisk, diskStamp != nil, Self.stamp(url) == diskStamp {
                 // Nothing more fits: the file already holds all it can.
                 file = next
                 needsAdopt = false

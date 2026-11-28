@@ -418,6 +418,15 @@ import Foundation
         let limitAfter = try Data(contentsOf: limitURL)
         precondition(limitAfter.count <= AgentTrustStore.maxFileBytes && AgentTrustStore(url: limitURL).lookup(keyID: String(format: "x%063d", overflow), host: hostA) == .revoked)
 
+        // An unreadable file is never taken for the last good one: turning receipt
+        // on replaces it even when the fitted list equals what was read before.
+        precondition(chmod(limitURL.path, 0o644) == 0)
+        atLimit.adoptDisk()
+        precondition(atLimit.readFailed)
+        precondition(atLimit.setAutoReceive(true) && !atLimit.readFailed && atLimit.autoReceive)
+        let replaced = AgentTrustStore(url: limitURL)
+        precondition(!replaced.readFailed && replaced.autoReceive)
+
         // Two histories that each fit but not together: this instance knows 2,000
         // revocations ending with K, and a restored backup holds 2,000 others plus
         // K's row with receipt on. K stays revoked across a restart.
@@ -437,9 +446,10 @@ import Foundation
         // What did not fit on disk stays revoked here and pending.
         precondition(merging.clients.isEmpty && merging.hasUnsavedDenials && !merging.changedOnDisk)
         precondition(merging.lookup(keyID: String(format: "a%063d", 0), host: hostA) == .revoked)
-        // A second backup taken earlier, with K's row and none of these, still
-        // does not bring K back in this run or after a restart.
+        // Two more restores in a row: first a copy without K's row (so K need not
+        // be written), then the copy with K's row. K is never trusted again.
         var earlier = theirs
+        earlier.clients = []
         earlier.revoked = (0..<2000).map { String(format: "c%063d", $0) }
         try AgentTrustStore.writePrivately(JSONEncoder().encode(earlier), mergeURL)
         merging.adoptDisk()
@@ -448,6 +458,7 @@ import Foundation
         precondition(AgentTrustStore(url: mergeURL).clients.isEmpty)
         try AgentTrustStore.writePrivately(JSONEncoder().encode(theirs), mergeURL)
         merging.adoptDisk()
+        precondition(merging.clients.isEmpty && merging.lookup(keyID: mergeApp.keyID, host: hostA) == .revoked)
         let mergedAgain = AgentTrustStore(url: mergeURL)
         precondition(mergedAgain.clients.isEmpty && mergedAgain.lookup(keyID: mergeApp.keyID, host: hostA) == .revoked)
         for keyID in theirs.revoked { precondition(mergedAgain.lookup(keyID: keyID, host: hostA) == .revoked) }
