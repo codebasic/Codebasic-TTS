@@ -164,9 +164,10 @@ final class AgentTrustStore {
         var merged = loaded
         for denial in pending { Self.apply(denial, to: &merged) }
         guard merged != loaded else {
-            // The file already says what the user asked for.
+            // The file already says what the user asked for, except one app's off
+            // for a row it does not have: that stays for when the row comes back.
             file = loaded
-            pending = []
+            pending.removeAll { Self.holds(loaded, $0) }
             return
         }
         file = merged
@@ -311,6 +312,19 @@ final class AgentTrustStore {
         }
     }
 
+    /// The file records this denial. One app's off is recorded only by a file
+    /// that has that app's row.
+    private static func holds(_ file: File, _ denial: Denial) -> Bool {
+        switch denial {
+        case .receiptOff:
+            return !file.autoReceive && file.receiptChoice == .off
+        case .appReceiptOff(let id):
+            return file.clients.first(where: { $0.id == id }).map { !$0.receiptEnabled } ?? false
+        case .revoke(let keyID):
+            return file.revoked.contains(keyID) && !file.clients.contains { $0.keyID == keyID }
+        }
+    }
+
     private static func revoke(_ keyID: String, in file: inout File) {
         file.revoked.append(keyID)
         if file.revoked.count > maxRevoked { file.revoked.removeFirst(file.revoked.count - maxRevoked) }
@@ -347,18 +361,12 @@ final class AgentTrustStore {
         if case .loaded(let disk, let stamp) = Self.readDisk(url), disk == next {
             diskStamp = stamp
             needsAdopt = false
-            pending = []
+            pending.removeAll { Self.holds(next, $0) }
         } else {
             needsAdopt = true
             // A denial counts as saved only once the file is seen to hold it.
-            if let denial, case .loaded(var disk, _) = Self.readDisk(url) {
-                // One app's off is held only by a file that has that app's row.
-                if case .appReceiptOff(let id) = denial, !disk.clients.contains(where: { $0.id == id }) { return false }
-                let seen = disk
-                Self.apply(denial, to: &disk)
-                if disk != seen { return false }
-            } else if denial != nil {
-                return false
+            if let denial {
+                guard case .loaded(let disk, _) = Self.readDisk(url), Self.holds(disk, denial) else { return false }
             }
         }
         return true

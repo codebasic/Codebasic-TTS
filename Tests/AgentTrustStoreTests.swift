@@ -146,6 +146,28 @@ import Foundation
         try AgentTrustStore.writePrivately(beforeGone, retryURL)
         retrying.adoptDisk()
         precondition(!retrying.changedOnDisk && AgentTrustStore(url: retryURL).receiptChoice == .off)
+        // One app's unsaved off survives a file without that app's row, and
+        // applies when the row comes back.
+        let rowURL = directory.appendingPathComponent("row.json")
+        var rowWritable = true
+        let rows = AgentTrustStore(url: rowURL, write: { bytes, url in
+            guard rowWritable else { throw POSIXError(.ENOSPC) }
+            try AgentTrustStore.writePrivately(bytes, url)
+        })
+        let rowApp = try rows.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "A", host: hostA)
+        let withRow = try Data(contentsOf: rowURL)
+        rowWritable = false
+        precondition(!rows.setReceiptEnabled(false, for: rowApp.id))
+        var withoutRow = try JSONDecoder().decode(AgentTrustStore.File.self, from: withRow)
+        withoutRow.clients = []
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(withoutRow), rowURL)
+        rowWritable = true
+        rows.adoptDisk()
+        precondition(rows.clients.isEmpty && rows.hasUnsavedDenials)
+        try AgentTrustStore.writePrivately(withRow, rowURL)
+        rows.adoptDisk()
+        precondition(rows.clients.map(\.receiptEnabled) == [false] && !rows.hasUnsavedDenials)
+        precondition(AgentTrustStore(url: rowURL).clients.map(\.receiptEnabled) == [false])
 
         // A denial that could not be saved is applied again on top of the file:
         // with a full revoked list, it is the disk's oldest entry that goes.
