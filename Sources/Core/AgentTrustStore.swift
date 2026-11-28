@@ -78,7 +78,11 @@ final class AgentTrustStore {
     }
 
     static let maxClients = AgentPairing.slotCount
-    static let maxRevoked = 64
+    /// Revocations are never dropped: any cut-off would let a restored older
+    /// copy bring a dropped key back. At about 70 bytes each, thousands fit
+    /// under this read limit; a file that would exceed it is not written, and
+    /// the denial stays pending (in effect here) and is retried.
+    static let maxFileBytes = 256 * 1024
     // Approval does not expire. An approved app stays approved until the user
     // revokes it, its key changes, or it is launched by a different app.
 
@@ -110,6 +114,8 @@ final class AgentTrustStore {
         switch Self.readDisk(url) {
         case .loaded(let loaded, let stamp):
             file = loaded
+            onDisk = loaded
+            lastGood = loaded
             loadedExisting = true
             diskStamp = stamp
         case .missing:
@@ -133,10 +139,15 @@ final class AgentTrustStore {
     /// the file again when it takes the socket over and whenever the file changed
     /// since its own last read or write. Missing or unreadable after this instance
     /// knew approvals: nothing is trusted and receipt is off. The user's denials
-    /// not yet saved are applied again on top of what is read.
-    func adoptDisk() {
+    /// not yet saved are applied again on top of what is read. An instance that
+    /// does not hold the socket (`writeBack == false`) only reads: what it would
+    /// write stays pending for when it takes the socket over.
+    func adoptDisk(writeBack: Bool = true) {
+        let known = file.revoked
         let disk = Self.readDisk(url)
         guard case .loaded(let loaded, let stamp) = disk else {
+            // What was last read is no longer what the file holds.
+            onDisk = nil
             if case .unreadable(let stamp) = disk {
                 diskStamp = stamp
                 needsAdopt = stamp == nil
@@ -158,23 +169,76 @@ final class AgentTrustStore {
         readFailed = false
         closedByDisk = false
         diskStamp = stamp
+        onDisk = loaded
+        lastGood = loaded
         needsAdopt = false
-        guard !pending.isEmpty else {
-            file = loaded
-            return
+        // Revocations are never undone (a revoked key cannot be approved again),
+        // so every revocation this run knows is kept, also over a restored older
+        // copy that predates it. Receipt choices are not merged this way: the user
+        // may have turned receipt back on through another instance in between.
+        // A missing one becomes a pending denial like the user's own, so a failed
+        // write-back is retried and only a re-read file holding it settles it.
+        for keyID in known where !Self.holds(loaded, .revoke(keyID)) && !pending.contains(.revoke(keyID)) {
+            pending.append(.revoke(keyID))
         }
         var merged = loaded
         for denial in pending { Self.apply(denial, to: &merged) }
         guard merged != loaded else {
-            // The file already says what the user asked for, except one app's off
-            // for a row it does not have: that stays for when the row comes back.
+            // The file already says what the user asked for (or nothing is
+            // pending), except one app's off for a row it does not have: that
+            // stays for when the row comes back.
             file = loaded
             // A file this run re-created never settles pending denials.
             if !recreated { pending.removeAll { Self.holds(loaded, $0) } }
             return
         }
         file = merged
+        guard writeBack else {
+            // Read again (and written) once this instance holds the socket.
+            needsAdopt = false
+            return
+        }
         _ = commit(merged, byUser: false)
+    }
+
+    private static func encodedSize(_ file: File) -> Int {
+        (try? JSONEncoder().encode(file))?.count ?? Int.max
+    }
+
+    /// What is written when `file` would pass the read limit: every revocation
+    /// that removes a row of the file last read (that app would connect again),
+    /// every revocation that file already holds, then the newest others that fit.
+    /// Nil when even the first two do not fit. Memory keeps all of them either way.
+    private static func fitting(_ file: File, onDisk: File?) -> File? {
+        let rows = Set((onDisk?.clients ?? []).map(\.keyID))
+        let own = Set(onDisk?.revoked ?? [])
+        let required = file.revoked.filter { rows.contains($0) || own.contains($0) }
+        // Newest first, so the oldest are the first left out.
+        var others = Array(file.revoked.filter { !rows.contains($0) && !own.contains($0) }.reversed())
+        var fitted = file
+        func build() -> [String] {
+            let kept = Set(required).union(others)
+            return file.revoked.filter { kept.contains($0) }
+        }
+        fitted.revoked = required
+        guard encodedSize(fitted) <= maxFileBytes else { return nil }
+        // Each entry adds its quoted bytes and a comma; trim to that estimate,
+        // then drop the oldest others until the exact size fits.
+        var budget = maxFileBytes - encodedSize(fitted)
+        var count = 0
+        for keyID in others {
+            let cost = keyID.utf8.count + 3
+            guard cost <= budget else { break }
+            budget -= cost
+            count += 1
+        }
+        others = Array(others.prefix(count))
+        fitted.revoked = build()
+        while encodedSize(fitted) > maxFileBytes, !others.isEmpty {
+            others.removeLast()
+            fitted.revoked = build()
+        }
+        return fitted
     }
 
     private func close(failed: Bool) {
@@ -330,7 +394,7 @@ final class AgentTrustStore {
             if let index = file.clients.firstIndex(where: { $0.id == id }) { file.clients[index].receivesDrafts = false }
         case .revoke(let keyID):
             file.clients.removeAll { $0.keyID == keyID }
-            if !file.revoked.contains(keyID) { revoke(keyID, in: &file) }
+            if !file.revoked.contains(keyID) { file.revoked.append(keyID) }
         }
     }
 
@@ -348,8 +412,7 @@ final class AgentTrustStore {
     }
 
     private static func revoke(_ keyID: String, in file: inout File) {
-        file.revoked.append(keyID)
-        if file.revoked.count > maxRevoked { file.revoked.removeFirst(file.revoked.count - maxRevoked) }
+        if !file.revoked.contains(keyID) { file.revoked.append(keyID) }
     }
 
     /// A denial is in effect here at once and stays pending until a re-read of
@@ -396,7 +459,27 @@ final class AgentTrustStore {
             needsAdopt = true
             return false
         }
-        guard let bytes = try? JSONEncoder().encode(next), (try? write(bytes, url)) != nil else {
+        // Never replace the file with one that could not be read back. Past the
+        // limit only the most important revocations are written; the rest stay in
+        // effect here and pending.
+        var toWrite = next
+        if Self.encodedSize(next) > Self.maxFileBytes {
+            guard let fitted = Self.fitting(next, onDisk: lastGood) else {
+                if !pending.isEmpty { needsAdopt = true }
+                return false
+            }
+            toWrite = fitted
+            if !readFailed, !closedByDisk, toWrite == onDisk, diskStamp != nil, Self.stamp(url) == diskStamp {
+                // Nothing more fits: the file already holds all it can.
+                file = next
+                needsAdopt = false
+                lastCommitSeen = true
+                if !recreated { pending.removeAll { Self.holds(toWrite, $0) } }
+                return true
+            }
+        }
+        guard let bytes = try? JSONEncoder().encode(toWrite), bytes.count <= Self.maxFileBytes,
+              (try? write(bytes, url)) != nil else {
             if !pending.isEmpty { needsAdopt = true }
             return false
         }
@@ -406,16 +489,24 @@ final class AgentTrustStore {
         // Remember the file only if it is what was just written. Otherwise (another
         // writer got in between, or it is gone) the next check reads it again and
         // the user's denials are applied to it once more.
-        if case .loaded(let disk, let stamp) = Self.readDisk(url), disk == next {
+        if case .loaded(let disk, let stamp) = Self.readDisk(url), disk == toWrite {
             diskStamp = stamp
+            onDisk = disk
+            lastGood = disk
             needsAdopt = false
             lastCommitSeen = true
-            if !recreated { pending.removeAll { Self.holds(next, $0) } }
+            if !recreated { pending.removeAll { Self.holds(toWrite, $0) } }
         } else {
             needsAdopt = true
         }
         return true
     }
+
+    /// The file as this instance last read or wrote it.
+    private var onDisk: File?
+    /// The last file read or written intact, kept while the file is missing or
+    /// unreadable: what it held is still what the fit keeps first.
+    private var lastGood: File?
 
     /// The last write was read back unchanged.
     private var lastCommitSeen = false
@@ -432,11 +523,11 @@ final class AgentTrustStore {
         guard fstat(fd, &meta) == 0 else { return .unreadable(nil) }
         let fileStamp = stamp(meta)
         guard (meta.st_mode & S_IFMT) == S_IFREG, meta.st_uid == getuid(),
-              meta.st_nlink == 1, meta.st_mode & 0o777 == 0o600, meta.st_size > 0, meta.st_size <= 256 * 1024
+              meta.st_nlink == 1, meta.st_mode & 0o777 == 0o600, meta.st_size > 0, meta.st_size <= maxFileBytes
         else { return .unreadable(fileStamp) }
         // A read error may be passing; only bytes that do not parse keep the stamp.
-        guard let bytes = try? reader.read(upToCount: 256 * 1024 + 1) else { return .unreadable(nil) }
-        guard bytes.count <= 256 * 1024,
+        guard let bytes = try? reader.read(upToCount: maxFileBytes + 1) else { return .unreadable(nil) }
+        guard bytes.count <= maxFileBytes,
               let loaded = try? JSONDecoder().decode(File.self, from: bytes), loaded.version == 1,
               loaded.clients.count <= maxClients,
               loaded.clients.allSatisfy({ AgentPairingProof.keyID($0.publicKey) == $0.keyID }),

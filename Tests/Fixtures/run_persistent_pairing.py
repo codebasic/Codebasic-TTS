@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Persistent agent pairing, end to end: the real signed helper and the app's real
-session controller, synthetic Korean drafts only. Everything lives under build/
-except the client keys, which go to the login keychain under one-off slot names
-and are deleted at the end. No installed app, user instruction, voice or provider
-is touched.
+session controller, synthetic Korean drafts only. Everything, including the
+helper's client keys, lives under a temporary root in build/ (`-D TTS_FIXTURE_HOME`).
+No installed app, user instruction, voice, provider or Application Support file is
+touched.
 
   run_persistent_pairing.py                 fixed scenarios, a few minutes of short waits
   run_persistent_pairing.py --real-idle plain|linked
@@ -24,13 +24,12 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-BUILD = Path(os.environ.get("TTS_BUILD_DIR", REPO / "build")).resolve()
-SOURCES = REPO / "Sources"
-APP_ID = "com.seongjoo.SelectedTextTTS"
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "Helpers"))
+import fixture_support as fs  # noqa: E402
+from fixture_support import APP_ID, BUILD, SOURCES  # noqa: E402
 from tts_mcp_client import Session, TEXT_LIMIT  # noqa: E402
 
-IDENTITY = os.environ.get("CODESIGN_IDENTITY", "Codebasic TTS Local")
 passed = []
 
 
@@ -93,33 +92,25 @@ class Server:
 
 
 def build(root):
-    runtime = root / "TTSRuntime.swift"
-    original = (SOURCES / "Core/TTSRuntime.swift").read_text()
-    path = r'"/private/tmp/\(prefix)-\(uid)"'
-    assert original.count(path) == 1
-    runtime.write_text(original.replace(path, r'"\(prefix)-\(uid)"'))   # sockets stay inside the fixture
-    sdk = subprocess.check_output(["/usr/bin/xcrun", "--sdk", "macosx26.5", "--show-sdk-path"], text=True).strip()
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root), "SDKROOT": sdk,
-           "CLANG_MODULE_CACHE_PATH": str(BUILD / "module-cache")}
+    env = fs.compile_env(root, BUILD / "module-cache")
     helper_src = REPO / "Helpers/AgentCatalogMCP.swift"
     other_src = root / "Other.swift"
     other_src.write_text(helper_src.read_text().replace('version":"2.0"', 'version":"2.0-other"'))
-    common = [runtime, SOURCES / "App/AgentPeerSigning.swift", SOURCES / "Core/AgentCatalog.swift"]
+    common = [SOURCES / "Core/TTSRuntime.swift", SOURCES / "App/AgentPeerSigning.swift", SOURCES / "Core/AgentCatalog.swift"]
     server = [SOURCES / "App/LocalInstructionSocket.swift", SOURCES / "App/AgentSessionController.swift",
-              SOURCES / "Core/AgentTrustStore.swift", SOURCES / "Core/AgentDeliveryProofs.swift",
+              SOURCES / "Core/Logging.swift", SOURCES / "Core/AgentTrustStore.swift", SOURCES / "Core/AgentDeliveryProofs.swift",
               SOURCES / "Core/ExplanationDraftWorkspace.swift", SOURCES / "Core/DraftStore.swift", SOURCES / "Core/AgentInstructionEditing.swift",
               HERE / "LocalExplanationDraftSocketProbe.swift"]
-    for name, identifier, files in (("helper", APP_ID + ".agent-helper", [helper_src]), ("server", APP_ID, server),
-                                    ("other", APP_ID + ".agent-helper", [other_src])):
+    for name, identifier, files, flags in (("helper", fs.HELPER_ID, [helper_src], []), ("server", APP_ID, server, ["-lsqlite3"]),
+                                           ("other", fs.HELPER_ID, [other_src], [])):
         binary = root / name
-        subprocess.run(["/usr/bin/swiftc", "-suppress-warnings", "-framework", "Security", *map(str, common + files),
-                        "-o", str(binary)], check=True, timeout=300, env=env)
-        subprocess.run(["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp=none", "--sign", IDENTITY,
-                        "--identifier", identifier, str(binary)], check=True, timeout=15, stderr=subprocess.DEVNULL)
+        subprocess.run(["/usr/bin/swiftc", "-suppress-warnings", *fs.FLAGS, "-framework", "Security", *flags,
+                        *map(str, common + files), "-o", str(binary)], check=True, timeout=300, env=env)
+        # The peer check pins a certificate leaf, so these need a certificate.
+        fs.sign(binary, identifier, certificate=True)
     shutil.copy2(root / "helper", root / "unsigned")
     # Without any signature the system will not run it at all; ad-hoc is the weakest runnable form.
-    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--identifier", APP_ID + ".agent-helper",
-                    str(root / "unsigned")], check=True, timeout=15, stderr=subprocess.DEVNULL)
+    fs.sign(root / "unsigned", fs.HELPER_ID, runtime=False)
 
 
 def main(real_idle):
@@ -129,16 +120,20 @@ def main(real_idle):
     with tempfile.TemporaryDirectory(prefix="p", dir=BUILD) as temp:
         root = Path(temp)
         build(root)
+        # Approval that survives restarts needs a registered (certificate-signed) agent
+        # app; an unverified launcher's approval lasts one run (#13).
+        from run_agent_app_connections import build_hosts
+        hosts = build_hosts(root, fs.compile_env(root, BUILD / "module-cache"))
         ipc = "codebasic-tts-mcp-" + str(os.getuid())
         trust = root / "agent-clients.json"
-        server_env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root)}
-        # The helper needs the real login keychain; nothing else of the user's is read.
-        client_env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]}
+        server_env = fs.env(root)
+        # The helper's keys stay under the fixture home too.
+        client_env = fs.env(root)
         helper = str(root / "helper")
         opened = []
 
         def client(slot=slot_a, binary=helper, launcher=None):
-            session = Session(binary, slot, launcher=launcher, cwd=root, env=client_env)
+            session = Session(binary, slot, launcher=launcher or [str(hosts["A"])], cwd=root, env=client_env)
             opened.append(session)
             return session
 
@@ -161,7 +156,8 @@ def main(real_idle):
             assert a.send("before-approval", "승인 전 대본")["outcome"] == "rejected" and server.documents() == []
             clicks = 0
             assert server("enable") == "ok"; clicks += 1
-            assert a.status() == "receiving_only"
+            # A new agent app needs one approval in the Agent tab (#13).
+            assert fs.approve(server, a) == "receiving_only"; clicks += 1
             shot = server.snapshot()
             assert shot["persistent"] and shot["trusted"] == [slot_a] and shot["auto"] and shot["hosts"][0]
             assert trust.stat().st_mode & 0o777 == 0o600
@@ -250,9 +246,10 @@ def main(real_idle):
             ok("screen lock (controller hook): refused while locked, same pairing re-proved and resumed after unlock")
 
             fresh(server)
-            b = client(slot_b)
+            # A different key is a different agent app now (#13): host B, not a second slot of A.
+            b = client(slot_b, launcher=[str(hosts["B"])])
             assert a.status() == "receiving_only"
-            assert b.status() == "other_agent" and b.send("b-1", "다른 키 대본")["outcome"] == "rejected"
+            assert b.status() == "approval_required" and b.send("b-1", "다른 키 대본")["outcome"] == "rejected"
             a.close()
             time.sleep(0.3)
             assert b.status() == "approval_required" and server.snapshot()["awaiting"] == slot_b
@@ -278,35 +275,52 @@ def main(real_idle):
             other.close(); unsigned.close()
             ok("different helper hash and ad-hoc signed helper cannot connect even with the approved slot name")
 
+            def forget_key(slot, host="A"):
+                """The helper's explicit key reset, run from the registered app it belongs to."""
+                return subprocess.run([str(hosts[host]), helper, "--client", slot, "--forget-key"],
+                                      cwd=root, env=client_env, timeout=10).returncode
+
+            def client_id():
+                [record] = json.loads(server("clients"))
+                return record["id"]
+
             a.close()
-            assert subprocess.run([helper, "--client", slot_a, "--forget-key"], cwd=root, env=client_env, timeout=10).returncode == 0
+            assert forget_key(slot_a) == 0
             a = client()
             assert a.status() == "approval_required"
-            assert server("allow-new") == "ok"; clicks += 1
-            assert a.status() == "receiving_only" and server.snapshot()["trusted"] == [slot_a]
+            assert fs.approve(server, a) == "receiving_only"; clicks += 1
+            assert server.snapshot()["trusted"] == [slot_a]
             ok("lost or replaced client key: blocked until a new approval, which supersedes the old record")
 
-            assert server("forget") == "ok"
+            # forget <id> revokes the app's key (#13): a late request and a restart with the
+            # same key are refused for good; only a key reset and a new approval connect again.
+            assert server("forget " + client_id()) == "ok"
             late = a.send("late", "잊은 뒤 늦은 요청")
             assert late["outcome"] == "rejected" and server.documents() == []
-            assert a.status() == "approval_required" and server.snapshot()["trusted"] == []
+            assert a.status() == "revoked" and server.snapshot()["trusted"] == []
             a.close()
             a = client()
-            assert a.status() == "approval_required" and not server.snapshot()["paired"]
-            assert server("allow-new") == "ok"; clicks += 1
-            assert a.status() == "receiving_only"
+            assert a.status() == "revoked" and not server.snapshot()["paired"]
+            a.close()
+            assert forget_key(slot_a) == 0
+            a = client()
+            assert a.status() == "approval_required"
+            assert fs.approve(server, a) == "receiving_only"; clicks += 1
             ok("forget: late request and restart are refused; only a new approval with a new key connects again")
 
-            assert server("disconnect") == "ok"
-            assert a.status() == "approval_required" and a.send("off", "끊은 뒤 대본")["outcome"] == "rejected"
+            # disconnect <id> is this app's receipt off (#13): it keeps the approval and stays
+            # off across client and app restarts; resume turns it back on with no new pairing.
+            assert server("disconnect " + client_id()) == "ok"
+            assert a.status() == "disabled" and a.send("off", "끊은 뒤 대본")["outcome"] == "rejected"
             a.close()
             a = client()
-            assert a.status() == "approval_required" and not server.snapshot()["auto"]
+            assert a.status() == "disabled" and not json.loads(server("clients"))[0]["receiptEnabled"]
             server.end()
             server = app()
-            assert a.status() == "approval_required"
-            assert server("enable") == "ok"
+            assert a.status() == "disabled"
+            assert server("resume " + client_id()) == "ok"
             assert a.status() == "receiving_only" and server.snapshot()["trusted"] == [slot_a]
+            assert json.loads(server("requests")) == []
             ok("disconnect: stops now and stays off across client and app restarts; turning it on needs no new pairing")
 
             assert server("select") == "ok" and a.status() == "ready"
@@ -377,8 +391,8 @@ def main(real_idle):
                     pass
             if server:
                 server.end()
-            for slot in (slot_a, slot_b):
-                subprocess.run([helper, "--client", slot, "--forget-key"], cwd=root, env=client_env, timeout=10)
+            for slot, host in ((slot_a, "A"), (slot_b, "B")):
+                subprocess.run([str(hosts[host]), helper, "--client", slot, "--forget-key"], cwd=root, env=client_env, timeout=10)
     print(f"{len(passed)} scenario groups passed")
 
 

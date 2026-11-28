@@ -4,10 +4,13 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+import fixture_support as fs  # noqa: E402
 CACHE = REPO / "build" / "clt-check" / "cache"
 CACHE.mkdir(parents=True, exist_ok=True)
 
@@ -52,9 +55,9 @@ with tempfile.TemporaryDirectory(prefix="u", dir=REPO / "build") as temp:
     sdk = subprocess.check_output(["/usr/bin/xcrun", "--sdk", "macosx26.5", "--show-sdk-path"], text=True).strip()
     # Relative socket names keep the fixture under the worktree without tying
     # macOS AF_UNIX length to a caller's checkout path.
-    env = {"PATH":"/usr/bin:/bin", "HOME":str(root), "TTS_APPROVAL_FIXTURE_ROOT":"ipc",
-           "TTS_APPROVAL_FIXTURE_PROFILE":str(profile)}
-    subprocess.run(["/usr/bin/swiftc", "-Onone", "-o", str(executable), *paths,
+    # `-D TTS_FIXTURE_HOME`: drafts, approvals and keys stay under the fixture home.
+    env = fs.env(root, TTS_APPROVAL_FIXTURE_ROOT="ipc", TTS_APPROVAL_FIXTURE_PROFILE=str(profile))
+    subprocess.run(["/usr/bin/swiftc", "-Onone", *fs.FLAGS, "-o", str(executable), *paths,
                     str(HERE / "TTSInstructionApprovalUI.swift"), "-framework", "AppKit", "-framework", "SwiftUI",
                     "-framework", "AVFoundation", "-framework", "Carbon", "-framework", "ApplicationServices",
                     "-lsqlite3"], check=True, timeout=130,

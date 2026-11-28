@@ -200,7 +200,7 @@ import Foundation
         precondition(!rows.setReceiptEnabled(false, for: rowApp.id) && rows.hasUnsavedDenials)
 
         // A denial that could not be saved is applied again on top of the file:
-        // with a full revoked list, it is the disk's oldest entry that goes.
+        // revocations are never dropped, so a long list keeps every entry and gains it.
         var fullWritable = true
         let fullURL = directory.appendingPathComponent("full.json")
         let full = AgentTrustStore(url: fullURL, write: { bytes, url in
@@ -212,15 +212,15 @@ import Foundation
         fullWritable = false
         precondition(!full.forget(kept.id) && full.lookup(keyID: kept.keyID, host: hostA) == .revoked)
         var older = try JSONDecoder().decode(AgentTrustStore.File.self, from: fullCopy)
-        older.revoked = (0..<AgentTrustStore.maxRevoked).map { "old-\($0)" }
+        older.revoked = (0..<64).map { "old-\($0)" }
         try AgentTrustStore.writePrivately(JSONEncoder().encode(older), fullURL)
         fullWritable = true
         full.adoptDisk()
         precondition(full.lookup(keyID: kept.keyID, host: hostA) == .revoked && full.clients.isEmpty)
         let fullAgain = AgentTrustStore(url: fullURL)
         precondition(fullAgain.lookup(keyID: kept.keyID, host: hostA) == .revoked)
-        precondition(fullAgain.file.revoked.count == AgentTrustStore.maxRevoked && !fullAgain.file.revoked.contains("old-0")
-                     && fullAgain.file.revoked.contains("old-1"))
+        precondition(fullAgain.file.revoked.count == 64 + 1 && fullAgain.file.revoked.contains("old-0")
+                     && fullAgain.file.revoked.contains("old-\(64 - 1)") && fullAgain.file.revoked.contains(kept.keyID))
 
         // A failed write-back is tried again at the next check. Unsaved denials
         // survive an unreadable file and apply to what is read afterwards; an app
@@ -264,6 +264,215 @@ import Foundation
         precondition(unlink(flakyURL.path) == 0 && vanishing.changedOnDisk)
         vanishing.adoptDisk()
         precondition(vanishing.clients.isEmpty && !vanishing.autoReceive)
+
+        // A saved revocation survives the file being removed and an older copy
+        // (from before the revocation, receipt on) being put back: the key stays
+        // revoked, its row does not come back, and the file is written again.
+        let restoreURL = directory.appendingPathComponent("restore.json")
+        let restoring = AgentTrustStore(url: restoreURL)
+        let keptKey = P256.Signing.PrivateKey().publicKey.x963Representation
+        let revokedKey = P256.Signing.PrivateKey().publicKey.x963Representation
+        let keptRow = try restoring.trust(publicKey: keptKey, label: "K", host: hostA)
+        let revokedRow = try restoring.trust(publicKey: revokedKey, label: "R", host: hostB)
+        precondition(restoring.setAutoReceive(true))
+        let beforeRevoke = try Data(contentsOf: restoreURL)
+        precondition(restoring.forget(revokedRow.id) && !restoring.hasUnsavedDenials)
+        precondition(unlink(restoreURL.path) == 0)
+        restoring.adoptDisk()
+        precondition(restoring.clients.isEmpty && restoring.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+        try AgentTrustStore.writePrivately(beforeRevoke, restoreURL)
+        restoring.adoptDisk()
+        precondition(restoring.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+        precondition(restoring.clients.map(\.id) == [keptRow.id] && !restoring.changedOnDisk)
+        precondition(!restoring.setReceiptEnabled(true, for: revokedRow.id))
+        let restoredAgain = AgentTrustStore(url: restoreURL)
+        precondition(restoredAgain.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+        precondition(restoredAgain.clients.map(\.id) == [keptRow.id])
+        // The same when the old copy comes back while this instance holds it in
+        // memory (no missing period in between).
+        try AgentTrustStore.writePrivately(beforeRevoke, restoreURL)
+        restoring.adoptDisk()
+        precondition(restoring.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+        precondition(AgentTrustStore(url: restoreURL).lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+
+        // An instance that does not hold the socket only reads: the old copy stays
+        // on disk until it takes the socket over, while the key is revoked for it.
+        try AgentTrustStore.writePrivately(beforeRevoke, restoreURL)
+        let standbyReader = restoring
+        standbyReader.adoptDisk(writeBack: false)
+        precondition(standbyReader.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+        let untouched = try Data(contentsOf: restoreURL)
+        precondition(untouched == beforeRevoke && standbyReader.hasUnsavedDenials)
+        standbyReader.adoptDisk()
+        precondition(!standbyReader.hasUnsavedDenials && !standbyReader.changedOnDisk)
+        precondition(AgentTrustStore(url: restoreURL).lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+
+        // Putting a known revocation back is retried when the write fails, so a
+        // restart afterwards does not bring the old approval back.
+        let restoreRetryURL = directory.appendingPathComponent("retry.json")
+        var restoreRetryWritable = true
+        let restoreRetrying = AgentTrustStore(url: restoreRetryURL, write: { bytes, url in
+            guard restoreRetryWritable else { throw POSIXError(.EIO) }
+            try AgentTrustStore.writePrivately(bytes, url)
+        })
+        _ = try restoreRetrying.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "K", host: hostA)
+        let restoreRetryRevoked = try restoreRetrying.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "R", host: hostB)
+        let restoreRetryBefore = try Data(contentsOf: restoreRetryURL)
+        precondition(restoreRetrying.forget(restoreRetryRevoked.id) && !restoreRetrying.hasUnsavedDenials)
+        try AgentTrustStore.writePrivately(restoreRetryBefore, restoreRetryURL)
+        restoreRetryWritable = false
+        restoreRetrying.adoptDisk()
+        precondition(restoreRetrying.lookup(keyID: restoreRetryRevoked.keyID, host: hostB) == .revoked)
+        precondition(restoreRetrying.hasUnsavedDenials && restoreRetrying.changedOnDisk)
+        restoreRetryWritable = true
+        restoreRetrying.adoptDisk()
+        precondition(!restoreRetrying.hasUnsavedDenials && !restoreRetrying.changedOnDisk)
+        precondition(AgentTrustStore(url: restoreRetryURL).lookup(keyID: restoreRetryRevoked.keyID, host: hostB) == .revoked)
+
+        // Merging a list that differs by one entry keeps both the known one and
+        // everything on disk.
+        let capURL = directory.appendingPathComponent("cap.json")
+        let capped = AgentTrustStore(url: capURL)
+        for index in 0..<64 { precondition(capped.forget(keyID: "R\(index)")) }
+        var shifted = try JSONDecoder().decode(AgentTrustStore.File.self, from: Data(contentsOf: capURL))
+        shifted.revoked = (1...64).map { "R\($0)" }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(shifted), capURL)
+        capped.adoptDisk()
+        precondition(!capped.hasUnsavedDenials && !capped.changedOnDisk)
+        let cappedAgain = AgentTrustStore(url: capURL)
+        for index in 0...64 {
+            precondition(cappedAgain.lookup(keyID: "R\(index)", host: hostA) == .revoked)
+        }
+
+        // A standby that remembers older revocations takes over a file holding
+        // newer ones: the merge keeps every entry once (nothing is ever trimmed, so
+        // their order does not matter), and the next revocation is added to them.
+        let takeoverURL = directory.appendingPathComponent("takeover.json")
+        var olderList = AgentTrustStore.File()
+        olderList.revoked = (0..<64).map { "older-\($0)" }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(olderList), takeoverURL)
+        let rememberer = AgentTrustStore(url: takeoverURL)
+        var newerList = AgentTrustStore.File()
+        newerList.revoked = (0..<64).map { "newer-\($0)" }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(newerList), takeoverURL)
+        let bothLists = Set(olderList.revoked + newerList.revoked)
+        rememberer.adoptDisk(writeBack: false)
+        precondition(Set(rememberer.file.revoked) == bothLists && rememberer.file.revoked.count == bothLists.count)
+        rememberer.adoptDisk()
+        precondition(!rememberer.hasUnsavedDenials && Set(rememberer.file.revoked) == bothLists
+                     && rememberer.file.revoked.count == bothLists.count)
+        precondition(rememberer.forget(keyID: "latest"))
+        let takenOver = AgentTrustStore(url: takeoverURL)
+        for keyID in olderList.revoked + newerList.revoked + ["latest"] {
+            precondition(takenOver.lookup(keyID: keyID, host: hostA) == .revoked)
+        }
+        precondition(takenOver.file.revoked.last == "latest")
+
+        // Thousands of revocations: none is ever dropped. With 2,048 already saved,
+        // a revocation whose first write fails is saved once writing works, and a
+        // restored backup taken before it (with the app's row) does not bring the
+        // app back. A file that would pass the read limit is never written.
+        let bigList = (0..<2048).map { String(format: "%064d", $0) }
+        let bigURL = directory.appendingPathComponent("big.json")
+        var bigWritable = true
+        let big = AgentTrustStore(url: bigURL, write: { bytes, url in
+            guard bigWritable else { throw POSIXError(.EIO) }
+            try AgentTrustStore.writePrivately(bytes, url)
+        })
+        let bigApp = try big.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "C", host: hostA)
+        var bigFile = try JSONDecoder().decode(AgentTrustStore.File.self, from: Data(contentsOf: bigURL))
+        bigFile.revoked = bigList
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(bigFile), bigURL)
+        big.adoptDisk()
+        let bigBackup = try Data(contentsOf: bigURL)
+        bigWritable = false
+        precondition(!big.forget(bigApp.id) && big.lookup(keyID: bigApp.keyID, host: hostA) == .revoked)
+        bigWritable = true
+        big.adoptDisk()
+        precondition(!big.hasUnsavedDenials && big.clients.isEmpty)
+        try AgentTrustStore.writePrivately(bigBackup, bigURL)
+        big.adoptDisk()
+        precondition(!big.hasUnsavedDenials && big.clients.isEmpty)
+        let bigAgain = AgentTrustStore(url: bigURL)
+        precondition(bigAgain.clients.isEmpty && bigAgain.file.revoked.count == bigList.count + 1)
+        precondition(bigAgain.lookup(keyID: bigApp.keyID, host: hostA) == .revoked)
+        for keyID in bigList { precondition(bigAgain.lookup(keyID: keyID, host: hostA) == .revoked) }
+        // Near the read limit: the next revocation stays in effect here but the
+        // file is not replaced by one that could not be read back.
+        let nearLimit = (0..<3900).map { String(format: "%064d", $0) }
+        var fullFile = AgentTrustStore.File()
+        fullFile.receiptChoice = .auto
+        fullFile.revoked = nearLimit
+        let limitURL = directory.appendingPathComponent("limit.json")
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(fullFile), limitURL)
+        let limitBefore = try Data(contentsOf: limitURL)
+        precondition(limitBefore.count <= AgentTrustStore.maxFileBytes)
+        let atLimit = AgentTrustStore(url: limitURL)
+        var overflow = 0
+        while (try JSONEncoder().encode(atLimit.file)).count <= AgentTrustStore.maxFileBytes - 67 {
+            overflow += 1
+            precondition(atLimit.forget(keyID: String(format: "x%063d", overflow)))
+        }
+        precondition(!atLimit.forget(keyID: "y" + String(repeating: "0", count: 63)) && atLimit.hasUnsavedDenials)
+        precondition(atLimit.lookup(keyID: "y" + String(repeating: "0", count: 63), host: hostA) == .revoked)
+        let limitAfter = try Data(contentsOf: limitURL)
+        precondition(limitAfter.count <= AgentTrustStore.maxFileBytes && AgentTrustStore(url: limitURL).lookup(keyID: String(format: "x%063d", overflow), host: hostA) == .revoked)
+
+        // An unreadable file is never taken for the last good one: turning receipt
+        // on replaces it even when the fitted list equals what was read before.
+        precondition(chmod(limitURL.path, 0o644) == 0)
+        atLimit.adoptDisk()
+        precondition(atLimit.readFailed)
+        precondition(atLimit.setAutoReceive(true) && !atLimit.readFailed && atLimit.autoReceive)
+        let replaced = AgentTrustStore(url: limitURL)
+        precondition(!replaced.readFailed && replaced.autoReceive)
+        // Replacing it keeps every revocation the last readable file held (the
+        // oldest too); only what never fit is left out, and it stays pending.
+        for keyID in nearLimit + (1...overflow).map({ String(format: "x%063d", $0) }) {
+            precondition(replaced.lookup(keyID: keyID, host: hostA) == .revoked)
+        }
+        precondition(atLimit.hasUnsavedDenials)
+
+        // Two histories that each fit but not together: this instance knows 2,000
+        // revocations ending with K, and a restored backup holds 2,000 others plus
+        // K's row with receipt on. K stays revoked across a restart.
+        let mergeURL = directory.appendingPathComponent("merge-limit.json")
+        let merging = AgentTrustStore(url: mergeURL)
+        let mergeApp = try merging.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "K", host: hostA)
+        precondition(merging.setAutoReceive(true))
+        var mine = try JSONDecoder().decode(AgentTrustStore.File.self, from: Data(contentsOf: mergeURL))
+        var theirs = mine
+        mine.revoked = (0..<1999).map { String(format: "a%063d", $0) }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(mine), mergeURL)
+        merging.adoptDisk()
+        precondition(merging.forget(mergeApp.id) && merging.file.revoked.count == 2000)
+        theirs.revoked = (0..<2000).map { String(format: "b%063d", $0) }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(theirs), mergeURL)
+        merging.adoptDisk()
+        // What did not fit on disk stays revoked here and pending.
+        precondition(merging.clients.isEmpty && merging.hasUnsavedDenials && !merging.changedOnDisk)
+        precondition(merging.lookup(keyID: String(format: "a%063d", 0), host: hostA) == .revoked)
+        // Two more restores in a row: first a copy without K's row (so K need not
+        // be written), then the copy with K's row. K is never trusted again.
+        var earlier = theirs
+        earlier.clients = []
+        earlier.revoked = (0..<2000).map { String(format: "c%063d", $0) }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(earlier), mergeURL)
+        merging.adoptDisk()
+        precondition(merging.clients.isEmpty && merging.lookup(keyID: mergeApp.keyID, host: hostA) == .revoked)
+        precondition(AgentTrustStore(url: mergeURL).lookup(keyID: mergeApp.keyID, host: hostA) == .revoked)
+        precondition(AgentTrustStore(url: mergeURL).clients.isEmpty)
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(theirs), mergeURL)
+        merging.adoptDisk()
+        precondition(merging.clients.isEmpty && merging.lookup(keyID: mergeApp.keyID, host: hostA) == .revoked)
+        let mergedAgain = AgentTrustStore(url: mergeURL)
+        precondition(mergedAgain.clients.isEmpty && mergedAgain.lookup(keyID: mergeApp.keyID, host: hostA) == .revoked)
+        for keyID in theirs.revoked { precondition(mergedAgain.lookup(keyID: keyID, host: hostA) == .revoked) }
+        for prefix in ["a", "b", "c"] {
+            precondition(merging.lookup(keyID: String(format: "\(prefix)%063d", 0), host: hostA) == .revoked)
+        }
+        let mergedBytes = try Data(contentsOf: mergeURL)
+        precondition(mergedBytes.count <= AgentTrustStore.maxFileBytes)
 
         // Reconnect policy shared with the helper.
         precondition(AgentReconnect.next(after: "receiving_only", attempt: 3) == .done)

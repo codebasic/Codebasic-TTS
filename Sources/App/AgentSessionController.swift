@@ -820,7 +820,8 @@ import Security
     private func adoptStoreAfterTakeover() {
         let wasFailed = trust.readFailed
         let priorKeys = Dictionary(trust.clients.map { ($0.id, $0.keyID) }, uniquingKeysWith: { first, _ in first })
-        trust.adoptDisk()
+        // Only the socket holder writes the file; another instance only reads it.
+        trust.adoptDisk(writeBack: pairingSocket != nil)
         // A remembered instruction choice belongs to the key that was approved
         // when it was made; a removed or replaced key does not inherit it.
         let keys = Dictionary(trust.clients.map { ($0.id, $0.keyID) }, uniquingKeysWith: { first, _ in first })
@@ -983,7 +984,7 @@ import Security
     }
 
     private func block(_ peer: LocalInstructionPeer) {
-        let limit = AgentTrustStore.maxRevoked
+        let limit = 1024
         if blockedPeers.count >= limit { blockedPeers.removeFirst() }
         blockedPeers.append(peer)
     }
@@ -1025,8 +1026,16 @@ import Security
         let socket = LocalApprovedSocket(peer: pair.peer, endpoint: AgentPairing.draftEndpoint(slot: pair.slot), directory: directory,
                                          lifetime: nil, maxFrame: AgentLimits.frameBytes,
                                          verified: Self.verifier(for: pair)) { [weak self] bytes, active in
-            guard let request = Self.decode(bytes) else { return Self.reply("invalid") }
-            guard Self.isV2(request["schema_version"]) else { return Self.reply("upgrade_required") }
+            // The result, the app (its signing identity, or the helper pid for an
+            // unverified one) and the lengths only; never the text, title,
+            // instruction, request key or key material.
+            var lengths = (display: 0, speech: 0)
+            func answer(_ status: String) -> Data {
+                Log.agent.info("[AGENT-DRAFT] receipt host=\(pair.host ?? "unverified", privacy: .public) pid=\(pair.peer.pid, privacy: .public) result=\(status, privacy: .public) display_len=\(lengths.display, privacy: .public) speech_len=\(lengths.speech, privacy: .public)")
+                return Self.reply(status)
+            }
+            guard let request = Self.decode(bytes) else { return answer("invalid") }
+            guard Self.isV2(request["schema_version"]) else { return answer("upgrade_required") }
             let base: Set<String> = ["schema_version", "idempotency_key", "display_text"]
             let linkedKeys: Set<String> = ["profile", "revision", "body_sha256", "proof"]
             var keys = Set(request.keys)
@@ -1040,10 +1049,11 @@ import Security
                   (request["title"] == nil || request["title"] is String),
                   ExplanationDraft(id: clientKey, display: display, speech: request["speech_text"] as? String,
                                    title: request["title"] as? String) != nil else {
-                return Self.reply("invalid")
+                return answer("invalid")
             }
             let speech = request["speech_text"] as? String
             let title = request["title"] as? String
+            lengths = (display.count, speech?.count ?? 0)
             let response = Reply()
             let signal = DispatchSemaphore(value: 0)
             let responseDeadline = DispatchTime.now() + .milliseconds(750)
@@ -1112,8 +1122,8 @@ import Security
                 self.rates[pair.client] = rate
                 response.set(result.rawValue)
             }
-            guard signal.wait(timeout: responseDeadline) == .success else { return Self.reply("unconfirmed") }
-            return Self.reply(response.get())
+            guard signal.wait(timeout: responseDeadline) == .success else { return answer("unconfirmed") }
+            return answer(response.get())
         }
         guard socket.start() else {
             status = socket.requiresPathInspection ? LocalApprovedSocket.unknownPathMessage : "대본 받기 소켓을 시작할 수 없습니다."
