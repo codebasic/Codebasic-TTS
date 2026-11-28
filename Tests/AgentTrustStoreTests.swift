@@ -200,7 +200,7 @@ import Foundation
         precondition(!rows.setReceiptEnabled(false, for: rowApp.id) && rows.hasUnsavedDenials)
 
         // A denial that could not be saved is applied again on top of the file:
-        // with a full revoked list, it is the disk's oldest entry that goes.
+        // merging never trims, so a full revoked list keeps every entry and gains it.
         var fullWritable = true
         let fullURL = directory.appendingPathComponent("full.json")
         let full = AgentTrustStore(url: fullURL, write: { bytes, url in
@@ -219,8 +219,8 @@ import Foundation
         precondition(full.lookup(keyID: kept.keyID, host: hostA) == .revoked && full.clients.isEmpty)
         let fullAgain = AgentTrustStore(url: fullURL)
         precondition(fullAgain.lookup(keyID: kept.keyID, host: hostA) == .revoked)
-        precondition(fullAgain.file.revoked.count == AgentTrustStore.maxRevoked && !fullAgain.file.revoked.contains("old-0")
-                     && fullAgain.file.revoked.contains("old-1"))
+        precondition(fullAgain.file.revoked.count == AgentTrustStore.maxRevoked + 1 && fullAgain.file.revoked.contains("old-0")
+                     && fullAgain.file.revoked.contains("old-\(AgentTrustStore.maxRevoked - 1)") && fullAgain.file.revoked.contains(kept.keyID))
 
         // A failed write-back is tried again at the next check. Unsaved denials
         // survive an unreadable file and apply to what is read afterwards; an app
