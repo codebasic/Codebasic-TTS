@@ -352,6 +352,8 @@ final class AgentTrustStore {
             needsAdopt = true
             // A denial counts as saved only once the file is seen to hold it.
             if let denial, case .loaded(var disk, _) = Self.readDisk(url) {
+                // One app's off is held only by a file that has that app's row.
+                if case .appReceiptOff(let id) = denial, !disk.clients.contains(where: { $0.id == id }) { return false }
                 let seen = disk
                 Self.apply(denial, to: &disk)
                 if disk != seen { return false }
