@@ -153,6 +153,8 @@ final class AgentTrustStore {
             needsAdopt = false
             return
         }
+        // A file this run did not write last (the original came back).
+        if stamp != diskStamp { recreated = false }
         readFailed = false
         closedByDisk = false
         diskStamp = stamp
@@ -368,19 +370,27 @@ final class AgentTrustStore {
     /// holding it; otherwise the file is read again (with pending denials applied
     /// on top) and the grant is refused.
     private func grant(_ next: File, byUser: Bool) -> Bool {
+        let before = file
         guard commit(next, byUser: byUser) else { return false }
         guard lastCommitSeen else {
+            // Nothing granted stays in memory, even if the file is now gone.
+            file = before
             adoptDisk()
             return false
         }
         return true
     }
 
+    /// This run wrote a file where the previous one had vanished; until another
+    /// file shows up there, its own writes do not settle pending denials.
+    private var recreated = false
+
     private func commit(_ next: File, byUser: Bool) -> Bool {
         lastCommitSeen = false
         // A file written where the last one vanished may be replaced by the
         // original again, so pending denials are not settled by it.
         let replacingMissing = closedByDisk && !readFailed
+        if replacingMissing { recreated = true }
         guard !readFailed || byUser else {
             needsAdopt = true
             return false
@@ -399,7 +409,7 @@ final class AgentTrustStore {
             diskStamp = stamp
             needsAdopt = false
             lastCommitSeen = true
-            if !replacingMissing { pending.removeAll { Self.holds(next, $0) } }
+            if !recreated { pending.removeAll { Self.holds(next, $0) } }
         } else {
             needsAdopt = true
         }

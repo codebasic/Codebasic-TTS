@@ -490,7 +490,11 @@ import Security
             switch trust.lookup(keyID: claim.keyID, host: host) {
             case .trusted(let record):
                 client = record.id
-                guard bindings[client] == nil, trust.setReceiptEnabled(true, for: client) else { return false }
+                guard bindings[client] == nil else { return false }
+                guard trust.setReceiptEnabled(true, for: client) else {
+                    adoptStoreAfterTakeover()
+                    return false
+                }
             default:
                 do {
                     let record = try trust.trust(publicKey: claim.publicKey, label: claim.label, host: host)
@@ -711,7 +715,11 @@ import Security
             Log.agent.info("[AGENT-CONN] receipt choice=\(self.receiptChoice.rawValue, privacy: .public) skip reason=policy_unreadable")
             return false
         }
-        guard setAutoReceive(true, byUser: byUser) else { return false }
+        guard setAutoReceive(true, byUser: byUser) else {
+            // The store may have read a changed file; apply it to live leases.
+            adoptStoreAfterTakeover()
+            return false
+        }
         if byUser, !trust.hasUnsavedDenials { status = "" }
         Log.agent.info("[AGENT-CONN] receipt choice=\(self.receiptChoice.rawValue, privacy: .public) set=on reason=\(reason, privacy: .public)")
         dropIfGone()
@@ -943,6 +951,8 @@ import Security
         if row.persistent {
             guard trust.setReceiptEnabled(true, for: client) else {
                 status = "이 에이전트의 받기 설정을 저장하지 못했습니다."
+                // The store may have read a changed file; apply it to live leases.
+                adoptStoreAfterTakeover()
                 return false
             }
             trusted = trust.clients
