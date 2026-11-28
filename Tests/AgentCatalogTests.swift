@@ -267,6 +267,22 @@ enum CodeExplanation { static let noChange = "변경 없음" }
         precondition(titled.title == "제목만 다른 글" && plain.title == nil && blank.title == nil)
         precondition(titled.fingerprintHex != plain.fingerprintHex && blank.fingerprintHex == plain.fingerprintHex)
 
+        // A setup that fails after SQLite handed out a handle (a file that exists but is
+        // not a database) returns nil without crashing and leaves the file as it was; a
+        // parent that is a regular file fails before any handle. This does not prove the
+        // handle is closed only once: SQLite rejects a second close of a freed handle
+        // quietly here (SQLITE_MISUSE), so the same run passes without `db = nil`.
+        let notDatabase = directory.appendingPathComponent("not-a-database.sqlite")
+        let junk = Data(repeating: 0x5A, count: 4096)
+        try! junk.write(to: notDatabase)
+        let fileParent = directory.appendingPathComponent("plain-file")
+        try! Data("x".utf8).write(to: fileParent)
+        for _ in 0..<50 {
+            precondition(SQLiteDraftStore(url: notDatabase) == nil)
+            precondition(SQLiteDraftStore(url: fileParent.appendingPathComponent("drafts.sqlite")) == nil)
+        }
+        precondition(try! Data(contentsOf: notDatabase) == junk)
+
         let url = directory.appendingPathComponent("drafts.sqlite")
         func open() -> ExplanationDraftWorkspace { ExplanationDraftWorkspace(store: SQLiteDraftStore(url: url)!) }
         var work = open()
@@ -367,7 +383,7 @@ enum CodeExplanation { static let noChange = "변경 없음" }
         let reopened = ExplanationDraftWorkspace(store: manualStore)
         precondition(reopened.display == "직접 쓴 글" && reopened.editorDocumentID == manualDocID)
         precondition(reopened.newDocument() && manualStore.activeID == nil)
-        print("Draft history: title rules, title kept out of body and playback, key duplicate/conflict, fallback title, 154 documents, search-time arrival, restart restore, storage failure, failed park keeps editor, manual draft reopens passed")
+        print("Draft history: title rules, title kept out of body and playback, key duplicate/conflict, fallback title, 154 documents, search-time arrival, restart restore, storage failure, failed database setup, failed park keeps editor, manual draft reopens passed")
     }
 
     /// Approval record rules, with real P-256 signatures and a controllable clock.
