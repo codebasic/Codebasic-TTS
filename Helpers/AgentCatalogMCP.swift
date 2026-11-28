@@ -695,6 +695,9 @@ struct ClientKey {
         #if TTS_AGENT_FIXTURE_KEYS
         // Integration fixtures use their own synthetic key directory.
         return ProcessInfo.processInfo.environment["TTS_AGENT_FIXTURE_KEY_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        #elseif TTS_FIXTURE_HOME
+        // Fixture builds keep keys under the fixture's home, never the user's.
+        return TTSRuntime.applicationSupport().appendingPathComponent("agent-client-keys", isDirectory: true)
         #else
         guard let entry = getpwuid(getuid()), let home = entry.pointee.pw_dir else { return nil }
         return TTSRuntime.applicationSupport(home: URL(fileURLWithPath: String(cString: home), isDirectory: true))

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Native signed CLI + app-side gate, offscreen/synthetic; all files in build/."""
+"""Native signed CLI + app-side gate, offscreen/synthetic; all files in build/.
+
+Built with `-D TTS_FIXTURE_HOME` (fixture identity, home and sockets under the root).
+"""
 import argparse
 import json
 import os
@@ -9,14 +12,15 @@ import selectors
 import socket
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-BUILD = Path(os.environ.get("TTS_BUILD_DIR", REPO / "build")).resolve()
-SOURCES = REPO / "Sources"
-APP_ID = "com.seongjoo.SelectedTextTTS"
+sys.path.insert(0, str(HERE))
+import fixture_support as fs  # noqa: E402
+from fixture_support import APP_ID, BUILD, SOURCES  # noqa: E402
 FIXTURE_SELECTOR = "66666666-6666-4666-8666-666666666666"
 
 
@@ -83,17 +87,11 @@ def main(preview):
     with tempfile.TemporaryDirectory(prefix="v", dir=BUILD) as temp:
         root = Path(temp)
         helper_src = REPO / "Helpers/AgentCatalogMCP.swift"
-        runtime = root / "TTSRuntime.swift"
-        original = (SOURCES / "Core/TTSRuntime.swift").read_text()
-        path = r'"/private/tmp/\(prefix)-\(uid)"'
-        assert original.count(path) == 1
-        runtime.write_text(original.replace(path, r'"\(prefix)-\(uid)"'))
-        sdk = subprocess.check_output(["/usr/bin/xcrun","--sdk","macosx26.5","--show-sdk-path"], text=True).strip()
-        env = {"PATH":"/usr/bin:/bin", "HOME":str(root), "TMPDIR":str(root)}
-        compile_env = {**env, "SDKROOT":sdk, "CLANG_MODULE_CACHE_PATH":str(BUILD/"module-cache")}
-        common = [runtime, SOURCES/"App/AgentPeerSigning.swift", SOURCES/"Core/AgentCatalog.swift"]
+        env = fs.env(root)
+        compile_env = fs.compile_env(root, BUILD / "module-cache")
+        common = [SOURCES/"Core/TTSRuntime.swift", SOURCES/"App/AgentPeerSigning.swift", SOURCES/"Core/AgentCatalog.swift"]
         server_src = [SOURCES/"App/LocalInstructionSocket.swift", SOURCES/"App/AgentSessionController.swift",
-                      SOURCES/"Core/AgentTrustStore.swift",
+                      SOURCES/"Core/Logging.swift", SOURCES/"Core/AgentTrustStore.swift",
                       SOURCES/"Core/AgentDeliveryProofs.swift", SOURCES/"Core/ExplanationDraftWorkspace.swift", SOURCES/"Core/DraftStore.swift",
                       SOURCES/"Core/AgentInstructionEditing.swift",
                       HERE / "LocalExplanationDraftSocketProbe.swift"]
@@ -102,13 +100,13 @@ def main(preview):
 
         def compile_signed(name, identifier, files, preview_build):
             binary = root / name
-            flags = ["-D", "TTS_LOCAL_PREVIEW"] if preview_build else []
+            flags = [*fs.FLAGS, *(["-D", "TTS_LOCAL_PREVIEW"] if preview_build else [])]
+            if binary.name.endswith("server"):
+                flags.append("-lsqlite3")
             subprocess.run(["/usr/bin/swiftc",*flags,"-framework","Security",*map(str,common+files),"-o",str(binary)],
-                           check=True, timeout=120, env=compile_env)
-            subprocess.run(["/usr/bin/codesign","--force","--options","runtime","--timestamp=none",
-                            "--sign",os.environ.get("CODESIGN_IDENTITY","Codebasic TTS Local"),
-                            "--identifier",identifier,str(binary)], check=True, timeout=15)
-            subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(binary)], check=True, timeout=15)
+                           check=True, timeout=300, env=compile_env)
+            # The peer check pins a certificate leaf, so these need a certificate.
+            fs.sign(binary, identifier, certificate=True)
 
         for name, identifier, files in (("helper",app_id+".agent-helper",[helper_src]),
                                         ("server",app_id,server_src),
@@ -119,9 +117,7 @@ def main(preview):
             compile_signed("product-server", APP_ID, server_src, False)
             compile_signed("wrong-id", APP_ID+".agent-helper", [helper_src], True)
         shutil.copy2(root / "server", root / "unhardened")
-        subprocess.run(["/usr/bin/codesign","--force","--timestamp=none",
-                        "--sign",os.environ.get("CODESIGN_IDENTITY","Codebasic TTS Local"),
-                        "--identifier",app_id,str(root / "unhardened")], check=True, timeout=15)
+        fs.sign(root / "unhardened", app_id, certificate=True, runtime=False)
         # Known zero-capability value; explicitly does not enable a network client.
         marker = {"com.apple.security.network.client": False}
         entitlements = root / "TestEntitlements.plist"
@@ -129,10 +125,7 @@ def main(preview):
         for base, identifier in (("helper", app_id+".agent-helper"), ("server", app_id)):
             entitled = root / ("entitled-" + base)
             shutil.copy2(root / base, entitled)
-            subprocess.run(["/usr/bin/codesign","--force","--timestamp=none","--options","runtime",
-                            "--sign",os.environ.get("CODESIGN_IDENTITY","Codebasic TTS Local"),
-                            "--identifier",identifier,"--entitlements",str(entitlements),str(entitled)], check=True, timeout=15)
-            subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(entitled)], check=True, timeout=15)
+            fs.sign(entitled, identifier, certificate=True, entitlements=entitlements)
             embedded = subprocess.check_output(["/usr/bin/codesign","--display","--xml","--entitlements","-",str(entitled)],
                                                stderr=subprocess.DEVNULL, timeout=12)
             assert plistlib.loads(embedded) == marker

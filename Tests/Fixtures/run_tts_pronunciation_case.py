@@ -52,10 +52,12 @@ with tempfile.TemporaryDirectory(prefix="tts-pronunciation-case-", dir=str(build
     sdk = subprocess.check_output(["/usr/bin/xcrun", "--sdk", "macosx26.5", "--show-sdk-path"], text=True).strip()
     env = dict(os.environ, SDKROOT=sdk, CLANG_MODULE_CACHE_PATH=str(cache),
                TTS_PRONUNCIATION_FIXTURE_PROFILE=str(profile))
-    subprocess.run(["/usr/bin/swiftc", "-Onone", "-o", str(binary), *sources, str(HERE / "TTSPronunciationCase.swift"),
+    # `-D TTS_FIXTURE_HOME`: AppState's drafts and approvals stay under the scratch home.
+    subprocess.run(["/usr/bin/swiftc", "-Onone", "-D", "TTS_FIXTURE_HOME", "-o", str(binary), *sources, str(HERE / "TTSPronunciationCase.swift"),
                     "-framework", "AppKit", "-framework", "SwiftUI", "-framework", "AVFoundation", "-framework", "Carbon",
                     "-framework", "ApplicationServices", "-lsqlite3"], check=True, timeout=140, env=env)
     # The execution context contains no provider or ambient application variables.
     subprocess.run([str(binary)], check=True, timeout=15, env={
-        "PATH": "/usr/bin:/bin", "HOME": str(scratch), "TTS_PRONUNCIATION_FIXTURE_PROFILE": str(profile),
+        "PATH": "/usr/bin:/bin", "HOME": str(scratch), "TTS_TEST_HOME": str(scratch),
+        "TTS_PRONUNCIATION_FIXTURE_PROFILE": str(profile),
     })

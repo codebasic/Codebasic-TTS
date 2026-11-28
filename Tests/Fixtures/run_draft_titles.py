@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Draft titles, the submission guide and the stored draft list, end to end: the real
 signed helper, the app's real session controller and its SQLite draft store, synthetic
-Korean drafts only. Built and run under build/; client keys use one-off keychain slots
-that are deleted at the end. Nothing is synthesized or played and no provider is called.
+Korean drafts only. Built and run under a temporary root in build/, client keys
+included (`-D TTS_FIXTURE_HOME`). Nothing is synthesized or played and no provider is called.
 """
 import json
 import os
@@ -14,6 +14,7 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import fixture_support as fs  # noqa: E402
 from run_persistent_pairing import BUILD, Server, Session, build, digest, ok, passed  # noqa: E402
 
 FAMILY = "👨‍👩‍👧‍👦"
@@ -26,8 +27,8 @@ def main():
         root = Path(temp)
         build(root)
         ipc = "codebasic-tts-mcp-" + str(os.getuid())
-        server_env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root)}
-        client_env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]}
+        server_env = fs.env(root)
+        client_env = fs.env(root)
         helper = str(root / "helper")
 
         def app():

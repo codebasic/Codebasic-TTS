@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Persistent agent pairing, end to end: the real signed helper and the app's real
-session controller, synthetic Korean drafts only. Everything lives under build/
-except the client keys, which go to the login keychain under one-off slot names
-and are deleted at the end. No installed app, user instruction, voice or provider
-is touched.
+session controller, synthetic Korean drafts only. Everything, including the
+helper's client keys, lives under a temporary root in build/ (`-D TTS_FIXTURE_HOME`).
+No installed app, user instruction, voice, provider or Application Support file is
+touched.
 
   run_persistent_pairing.py                 fixed scenarios, a few minutes of short waits
   run_persistent_pairing.py --real-idle plain|linked
@@ -24,13 +24,12 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-BUILD = Path(os.environ.get("TTS_BUILD_DIR", REPO / "build")).resolve()
-SOURCES = REPO / "Sources"
-APP_ID = "com.seongjoo.SelectedTextTTS"
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "Helpers"))
+import fixture_support as fs  # noqa: E402
+from fixture_support import APP_ID, BUILD, SOURCES  # noqa: E402
 from tts_mcp_client import Session, TEXT_LIMIT  # noqa: E402
 
-IDENTITY = os.environ.get("CODESIGN_IDENTITY", "Codebasic TTS Local")
 passed = []
 
 
@@ -93,33 +92,25 @@ class Server:
 
 
 def build(root):
-    runtime = root / "TTSRuntime.swift"
-    original = (SOURCES / "Core/TTSRuntime.swift").read_text()
-    path = r'"/private/tmp/\(prefix)-\(uid)"'
-    assert original.count(path) == 1
-    runtime.write_text(original.replace(path, r'"\(prefix)-\(uid)"'))   # sockets stay inside the fixture
-    sdk = subprocess.check_output(["/usr/bin/xcrun", "--sdk", "macosx26.5", "--show-sdk-path"], text=True).strip()
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root), "SDKROOT": sdk,
-           "CLANG_MODULE_CACHE_PATH": str(BUILD / "module-cache")}
+    env = fs.compile_env(root, BUILD / "module-cache")
     helper_src = REPO / "Helpers/AgentCatalogMCP.swift"
     other_src = root / "Other.swift"
     other_src.write_text(helper_src.read_text().replace('version":"2.0"', 'version":"2.0-other"'))
-    common = [runtime, SOURCES / "App/AgentPeerSigning.swift", SOURCES / "Core/AgentCatalog.swift"]
+    common = [SOURCES / "Core/TTSRuntime.swift", SOURCES / "App/AgentPeerSigning.swift", SOURCES / "Core/AgentCatalog.swift"]
     server = [SOURCES / "App/LocalInstructionSocket.swift", SOURCES / "App/AgentSessionController.swift",
-              SOURCES / "Core/AgentTrustStore.swift", SOURCES / "Core/AgentDeliveryProofs.swift",
+              SOURCES / "Core/Logging.swift", SOURCES / "Core/AgentTrustStore.swift", SOURCES / "Core/AgentDeliveryProofs.swift",
               SOURCES / "Core/ExplanationDraftWorkspace.swift", SOURCES / "Core/DraftStore.swift", SOURCES / "Core/AgentInstructionEditing.swift",
               HERE / "LocalExplanationDraftSocketProbe.swift"]
-    for name, identifier, files in (("helper", APP_ID + ".agent-helper", [helper_src]), ("server", APP_ID, server),
-                                    ("other", APP_ID + ".agent-helper", [other_src])):
+    for name, identifier, files, flags in (("helper", fs.HELPER_ID, [helper_src], []), ("server", APP_ID, server, ["-lsqlite3"]),
+                                           ("other", fs.HELPER_ID, [other_src], [])):
         binary = root / name
-        subprocess.run(["/usr/bin/swiftc", "-suppress-warnings", "-framework", "Security", *map(str, common + files),
-                        "-o", str(binary)], check=True, timeout=300, env=env)
-        subprocess.run(["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp=none", "--sign", IDENTITY,
-                        "--identifier", identifier, str(binary)], check=True, timeout=15, stderr=subprocess.DEVNULL)
+        subprocess.run(["/usr/bin/swiftc", "-suppress-warnings", *fs.FLAGS, "-framework", "Security", *flags,
+                        *map(str, common + files), "-o", str(binary)], check=True, timeout=300, env=env)
+        # The peer check pins a certificate leaf, so these need a certificate.
+        fs.sign(binary, identifier, certificate=True)
     shutil.copy2(root / "helper", root / "unsigned")
     # Without any signature the system will not run it at all; ad-hoc is the weakest runnable form.
-    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--identifier", APP_ID + ".agent-helper",
-                    str(root / "unsigned")], check=True, timeout=15, stderr=subprocess.DEVNULL)
+    fs.sign(root / "unsigned", fs.HELPER_ID, runtime=False)
 
 
 def main(real_idle):
@@ -131,9 +122,9 @@ def main(real_idle):
         build(root)
         ipc = "codebasic-tts-mcp-" + str(os.getuid())
         trust = root / "agent-clients.json"
-        server_env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root)}
-        # The helper needs the real login keychain; nothing else of the user's is read.
-        client_env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]}
+        server_env = fs.env(root)
+        # The helper's keys stay under the fixture home too.
+        client_env = fs.env(root)
         helper = str(root / "helper")
         opened = []
 
