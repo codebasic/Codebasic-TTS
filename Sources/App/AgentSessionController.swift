@@ -199,8 +199,7 @@ import Security
          selectionWaiting: Duration = .seconds(90),
          noSessionDelay: Duration = .seconds(5),
          trust: AgentTrustStore = AgentTrustStore(
-            url: TTSRuntime.applicationSupport().appendingPathComponent("agent-approvals.json"),
-            legacyURL: TTSRuntime.applicationSupport().appendingPathComponent("agent-clients.json"))) {
+            url: TTSRuntime.applicationSupport().appendingPathComponent("agent-approvals.json"))) {
         self.directory = directory
         self.bundledHelper = bundledHelper
         self.selectionWaiting = selectionWaiting
@@ -698,7 +697,16 @@ import Security
 
     private func turnOnReceive(byUser: Bool, reason: String) -> Bool {
         guard !locked, startPairing() else { return false }
+        let wasUnreadable = trust.readFailed
         adoptIfChanged()
+        // Turning receipt on over an unreadable file starts a new, empty list. If
+        // this click is what found the file unreadable, show that first and let
+        // the user decide with the next click.
+        if byUser, trust.readFailed, !wasUnreadable {
+            status = "저장된 승인 파일을 읽을 수 없습니다. 다시 켜면 승인 목록을 비운 새 설정으로 바꿉니다."
+            Log.agent.info("[AGENT-CONN] receipt choice=\(self.receiptChoice.rawValue, privacy: .public) skip reason=policy_unreadable")
+            return false
+        }
         guard setAutoReceive(true, byUser: byUser) else { return false }
         Log.agent.info("[AGENT-CONN] receipt choice=\(self.receiptChoice.rawValue, privacy: .public) set=on reason=\(reason, privacy: .public)")
         dropIfGone()

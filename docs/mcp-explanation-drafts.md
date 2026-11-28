@@ -84,15 +84,15 @@ Helpers/tts_mcp_client.py --helper "<앱>/Contents/Helpers/CodebasicAgentMCP" se
 
 승인을 알고 있던 상태에서 파일이 사라졌거나 읽을 수 없으면 승인 없음·받기 꺼짐으로 보고, 철회한 키는 계속 철회 상태로 둡니다. 읽을 수 없는 파일은 앱이 덮어쓰지 않고 탭에 안내하며, 다시 읽히면 그 내용을 채택합니다. 이때 끊긴 도우미는 철회로 보지 않고 다시 신호를 받습니다. 저장하지 못한 사용자의 거부(전체 받기 끄기, 앱별 받기 끄기, 승인 철회)는 이 인스턴스에서 바로 적용되고, 파일을 다시 읽을 때 그 내용 위에 다시 적용해 저장합니다. 파일을 읽을 수 없는 동안 사용자가 전체 받기를 켜면 승인 목록을 비운 새 설정으로 파일을 바꿉니다. 화면 잠금과 콘솔 사용자 전환은 따로 추적해 둘 다 풀렸을 때만 받기를 다시 엽니다.
 
-이전 빌드(#13 통합 브랜치)는 `agent-clients.json`을 썼습니다. 새 파일이 없을 때 한 번만 가져오고 원본은 `agent-clients.json.migrated`로 바꿔 다시 가져오지 않습니다. 이후 이전 빌드를 함께 띄워도 서로 다른 파일을 쓰므로, 잠금 없는 동시 쓰기로 철회나 끄기가 되살아나는 경합이 없습니다. 이 기능 전까지 승인 파일을 쓰는 버전은 main에 배포된 적이 없습니다.
+이전 빌드(#13 통합 브랜치, 배포된 적 없음)는 `agent-clients.json`을 썼습니다. 이 파일은 가져오지 않으므로 그 빌드에서 승인한 앱은 한 번 다시 승인해야 하며, 이전 빌드를 함께 띄워도 서로 다른 파일을 써서 철회나 끄기가 되살아나지 않습니다. 저장하지 못한 거부는 다음 확인(도우미 상태 확인, 탭 열기, 설정 변경) 때 다시 저장을 시도합니다. 읽을 수 없는 파일을 이번 클릭에서 처음 발견했다면 받기를 켜지 않고 먼저 안내하며, 다시 켜야 빈 목록으로 바꿉니다.
 
 사용자가 `전체 받기 끄기`를 누르면 그 선택(`receiptChoice=off`)이 저장되어, 탭을 열어도 다시 켜지지 않습니다. 이 기능 이전 버전에서 받기가 꺼진 채 저장된 파일도 같은 이유로 꺼진 채 두고, 사용자가 받기를 켜거나 끌 때까지 탭에 안내합니다.
 
 앱과 도우미는 같은 subsystem에 다음 줄을 남깁니다(도우미 줄도 같은 명령으로 모입니다).
 
 - `presence state=open|closed tab=<n> window=visible|hidden`: 탭 열림 상태.
-- `receipt choice=auto|off set=on|off reason=tab_open|user`, `receipt choice=… skip reason=user_off|migration|locked`: 받기를 켰거나 켜지 않은 이유.
-- `ready post reason=launch|configure|tab_open|unlock|receipt_on|resume|binding_drop seq=<n> result=ok`: 준비 신호.
+- `receipt choice=auto|off set=on|off reason=tab_open|user`, `receipt choice=… skip reason=user_off|migration|locked|policy_unreadable`: 받기를 켰거나 켜지 않은 이유.
+- `ready post reason=launch|configure|tab_open|unlock|receipt_on|resume|binding_drop|policy_readable seq=<n> result=ok`: 준비 신호.
 - `presence no_session after_ms=<ms>`: 탭을 연 뒤 접속한 도우미가 없음.
 - `helper attempt trigger=initialized|ready|retry key=<키 ID 앞 12자> result=<상태>`: 도우미가 스스로 시도한 결과. 이어서 `connect … lookup=trusted result=receiving_only`가 같은 키로 찍히면 클릭 없이 연결된 것입니다.
 - `helper retry attempt=<n> delay_ms=<ms> reason=<상태>`, `helper wait reason=<상태|terminal:상태>`: 도우미의 다음 행동.

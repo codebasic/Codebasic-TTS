@@ -100,31 +100,23 @@ final class AgentTrustStore {
     /// by the user turning receipt on, which starts a new list.
     private(set) var readFailed = false
 
-    /// `legacyURL` is the file used by builds before this one. It is imported
-    /// once when this file does not exist yet, then renamed so that it is never
-    /// imported again; those builds keep writing only their own file.
-    init(url: URL, legacyURL: URL? = nil, now: @escaping () -> Date = Date.init,
+    /// Builds before this one (never released) used another file name; their
+    /// approvals are not imported, so those builds never share a file with this one.
+    init(url: URL, now: @escaping () -> Date = Date.init,
          write: @escaping (Data, URL) throws -> Void = AgentTrustStore.writePrivately) {
         self.url = url
         self.now = now
         self.write = write
-        var imported: File?
         switch Self.readDisk(url) {
         case .loaded(let loaded, let stamp):
             file = loaded
             loadedExisting = true
             diskStamp = stamp
         case .missing:
-            if let legacyURL, case .loaded(let legacy, _) = Self.readDisk(legacyURL) {
-                file = legacy
-                loadedExisting = true
-                imported = legacy
-            } else {
-                // A first launch may connect by itself.
-                file = File()
-                file.receiptChoice = .auto
-                loadedExisting = false
-            }
+            // A first launch may connect by itself.
+            file = File()
+            file.receiptChoice = .auto
+            loadedExisting = false
         case .unreadable(let stamp):
             // A file that exists but is not ours is no trust and no choice, so
             // receipt stays off until the user turns it on.
@@ -134,14 +126,6 @@ final class AgentTrustStore {
             closedByDisk = true
             diskStamp = stamp
             needsAdopt = stamp == nil
-        }
-        if let imported, let legacyURL {
-            if commit(imported, byUser: false) {
-                _ = Darwin.rename(legacyURL.path, legacyURL.path + ".migrated")
-            } else {
-                // Nothing on disk to stand behind the import: no trust this run.
-                close(failed: false)
-            }
         }
     }
 
@@ -176,8 +160,14 @@ final class AgentTrustStore {
         }
         var merged = loaded
         for denial in pending { Self.apply(denial, to: &merged) }
+        guard merged != loaded else {
+            // The file already says what the user asked for.
+            file = loaded
+            pending = []
+            return
+        }
         file = merged
-        if !commit(merged, byUser: false) { needsAdopt = true }
+        _ = commit(merged, byUser: false)
     }
 
     private func close(failed: Bool) {
@@ -319,28 +309,38 @@ final class AgentTrustStore {
     /// The denial is in effect here at once; if it cannot be saved it stays
     /// pending and is applied again to the file when it can be.
     private func commitDenial(_ next: File, _ denial: Denial) -> Bool {
-        guard !commit(next, byUser: false) else { return true }
+        guard !commit(next, byUser: false, denial: denial) else { return true }
         file = next
         if !pending.contains(denial) { pending.append(denial) }
+        // Try again at the next check, even if nothing else changes the file.
+        needsAdopt = true
         return false
     }
 
     /// Nothing is written over a file that could not be read, except a user's
     /// turning receipt on, which replaces it with a new list.
-    private func commit(_ next: File, byUser: Bool) -> Bool {
-        guard !readFailed || byUser else { return false }
-        guard let bytes = try? JSONEncoder().encode(next), (try? write(bytes, url)) != nil else { return false }
+    private func commit(_ next: File, byUser: Bool, denial: Denial? = nil) -> Bool {
+        guard !readFailed || byUser else {
+            needsAdopt = true
+            return false
+        }
+        guard let bytes = try? JSONEncoder().encode(next), (try? write(bytes, url)) != nil else {
+            if !pending.isEmpty { needsAdopt = true }
+            return false
+        }
         file = next
-        pending = []
         readFailed = false
         closedByDisk = false
-        // Remember the file only if it is what was just written; otherwise (another
-        // writer got in between, or it is gone) the next check reads it again.
+        // Remember the file only if it is what was just written. Otherwise (another
+        // writer got in between, or it is gone) the next check reads it again and
+        // the user's denials are applied to it once more.
         if case .loaded(let disk, let stamp) = Self.readDisk(url), disk == next {
             diskStamp = stamp
             needsAdopt = false
+            pending = []
         } else {
             needsAdopt = true
+            if let denial, !pending.contains(denial) { pending.append(denial) }
         }
         return true
     }

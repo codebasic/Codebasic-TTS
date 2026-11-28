@@ -109,18 +109,23 @@ import Foundation
         precondition(!corrupt.setAutoReceive(false) && corrupt.readFailed)
         precondition(corrupt.setAutoReceive(true) && !corrupt.readFailed && AgentTrustStore(url: corruptURL).autoReceive)
 
-        // The previous builds' file is imported once and then set aside.
-        let legacyClientsURL = directory.appendingPathComponent("legacy-clients.json")
-        let importedURL = directory.appendingPathComponent("approvals.json")
-        let legacyKey = P256.Signing.PrivateKey().publicKey.x963Representation
-        let legacyClient = try AgentTrustStore(url: legacyClientsURL).trust(publicKey: legacyKey, label: "L", host: hostA)
-        let importing = AgentTrustStore(url: importedURL, legacyURL: legacyClientsURL)
-        precondition(importing.clients.map(\.id) == [legacyClient.id] && !importing.changedOnDisk)
-        precondition(access(legacyClientsURL.path, F_OK) != 0 && access(legacyClientsURL.path + ".migrated", F_OK) == 0)
-        precondition(importing.forget(legacyClient.id))
-        precondition(unlink(importedURL.path) == 0)
-        let notReimported = AgentTrustStore(url: importedURL, legacyURL: legacyClientsURL)
-        precondition(notReimported.clients.isEmpty && notReimported.receiptChoice == .auto)
+        // A denial that failed to save is tried again at the next check even when
+        // nothing else changed the file, and survives a restart once saved.
+        var spaceLeft = true
+        let retryURL = directory.appendingPathComponent("retry-denial.json")
+        let retrying = AgentTrustStore(url: retryURL, write: { bytes, url in
+            guard spaceLeft else { throw POSIXError(.ENOSPC) }
+            try AgentTrustStore.writePrivately(bytes, url)
+        })
+        let retried = try retrying.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "R", host: hostA)
+        precondition(retrying.setAutoReceive(true) && !retrying.changedOnDisk)
+        spaceLeft = false
+        precondition(!retrying.forget(retried.id) && !retrying.setAutoReceive(false) && retrying.changedOnDisk)
+        spaceLeft = true
+        retrying.adoptDisk()
+        precondition(!retrying.changedOnDisk)
+        let retryReopened = AgentTrustStore(url: retryURL)
+        precondition(!retryReopened.autoReceive && retryReopened.lookup(keyID: retried.keyID, host: hostA) == .revoked)
 
         // A denial that could not be saved is applied again on top of the file:
         // with a full revoked list, it is the disk's oldest entry that goes.
