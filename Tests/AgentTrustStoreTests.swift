@@ -265,6 +265,36 @@ import Foundation
         vanishing.adoptDisk()
         precondition(vanishing.clients.isEmpty && !vanishing.autoReceive)
 
+        // A saved revocation survives the file being removed and an older copy
+        // (from before the revocation, receipt on) being put back: the key stays
+        // revoked, its row does not come back, and the file is written again.
+        let restoreURL = directory.appendingPathComponent("restore.json")
+        let restoring = AgentTrustStore(url: restoreURL)
+        let keptKey = P256.Signing.PrivateKey().publicKey.x963Representation
+        let revokedKey = P256.Signing.PrivateKey().publicKey.x963Representation
+        let kept = try restoring.trust(publicKey: keptKey, label: "K", host: hostA)
+        let revokedRow = try restoring.trust(publicKey: revokedKey, label: "R", host: hostB)
+        precondition(restoring.setAutoReceive(true))
+        let beforeRevoke = try Data(contentsOf: restoreURL)
+        precondition(restoring.forget(revokedRow.id) && !restoring.hasUnsavedDenials)
+        precondition(unlink(restoreURL.path) == 0)
+        restoring.adoptDisk()
+        precondition(restoring.clients.isEmpty && restoring.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+        try AgentTrustStore.writePrivately(beforeRevoke, restoreURL)
+        restoring.adoptDisk()
+        precondition(restoring.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+        precondition(restoring.clients.map(\.id) == [kept.id] && !restoring.changedOnDisk)
+        precondition(!restoring.setReceiptEnabled(true, for: revokedRow.id))
+        let restoredAgain = AgentTrustStore(url: restoreURL)
+        precondition(restoredAgain.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+        precondition(restoredAgain.clients.map(\.id) == [kept.id])
+        // The same when the old copy comes back while this instance holds it in
+        // memory (no missing period in between).
+        try AgentTrustStore.writePrivately(beforeRevoke, restoreURL)
+        restoring.adoptDisk()
+        precondition(restoring.lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+        precondition(AgentTrustStore(url: restoreURL).lookup(keyID: revokedRow.keyID, host: hostB) == .revoked)
+
         // Reconnect policy shared with the helper.
         precondition(AgentReconnect.next(after: "receiving_only", attempt: 3) == .done)
         precondition(AgentReconnect.next(after: "ready", attempt: 0) == .done)

@@ -202,7 +202,7 @@ case "${1:-install}" in
     echo "==> Compiling + running unit tests"
     mkdir -p "$BUILD_DIR"
     /usr/bin/python3 -B -m unittest discover -s "$HERE/Tests" -p 'test_mcp*.py' -v
-    swiftc -O "$RUNTIME_SOURCE" "$HERE/Sources/Core/TextSplitter.swift" "$HERE/Sources/App/LocalSpeechSocket.swift" \
+    swiftc -O "$RUNTIME_SOURCE" "$HERE/Sources/Core/TextSplitter.swift" "$HERE/Sources/Core/Logging.swift" "$HERE/Sources/App/LocalSpeechSocket.swift" \
       "$HERE/Tests/LocalSpeechGateTests.swift" -o "$BUILD_DIR/local-speech-gate-tests"
     "$BUILD_DIR/local-speech-gate-tests"
     catalog_fixture="$(mktemp -d "$BUILD_DIR/catalog-test.XXXXXX")"

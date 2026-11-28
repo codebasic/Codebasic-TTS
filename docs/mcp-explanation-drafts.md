@@ -64,7 +64,7 @@ Helpers/tts_mcp_client.py --helper "<앱>/Contents/Helpers/CodebasicAgentMCP" se
 
 ## 연결 로그로 확인
 
-앱은 연결 판단마다 `agent` 카테고리에 `[AGENT-CONN]` 한 줄을 남깁니다. 대본·지시·키는 기록하지 않습니다.
+앱은 연결 판단마다 `agent` 카테고리에 `[AGENT-CONN]` 한 줄을, 대본 접수와 음성 요청마다 각각 `[AGENT-DRAFT]`, `[AGENT-SPEECH]` 한 줄을 남깁니다. 대본·지시·키는 기록하지 않습니다.
 
 ```sh
 /usr/bin/log show --last 1h --info --style compact --predicate 'subsystem == "com.seongjoo.SelectedTextTTS" AND category == "agent"'
@@ -73,6 +73,8 @@ Helpers/tts_mcp_client.py --helper "<앱>/Contents/Helpers/CodebasicAgentMCP" se
 - `connect host=<앱 식별자|unverified> key=<키 ID 앞 12자> lookup=<trusted|unknown|revoked|host_changed> result=<상태>`: 재연결 때 앱을 알아봤는지와 결과. 승인한 앱이 재시작 후 `lookup=trusted result=ready`(또는 `receiving_only`)이면 재승인 없이 연결된 것입니다.
 - `approve host=… client=… scope=<persistent|this_run> result=ok|store_failed`: 승인. `this_run`은 앱을 식별할 수 없어 이번 실행에만 허용한 경우입니다.
 - `revoke host=… client=… result=ok|unsaved`: 승인 철회.
+- `[AGENT-DRAFT] receipt host=… client=… result=<accepted|duplicate|conflict|busy|rate_limited|instruction_required|unproven|invalid|upgrade_required|unconfirmed|disabled> display_len=<글자 수> speech_len=<글자 수>`: 대본 접수 결과. 본문은 남기지 않고 길이만 남깁니다.
+- `[AGENT-SPEECH] request pid=<요청 프로세스> result=<accepted|duplicate|conflict|busy|invalid|unconfirmed> len=<글자 수>`: 음성 소켓 요청 결과. 이 소켓은 앱별 승인이 없으므로 앱 대신 요청한 프로세스 번호를 남깁니다.
 
 ### 에이전트 탭 자동 연결 (#31)
 
@@ -82,7 +84,7 @@ Helpers/tts_mcp_client.py --helper "<앱>/Contents/Helpers/CodebasicAgentMCP" se
 
 승인·받기 설정은 `agent-approvals.json`에 저장하며, 페어링 소켓을 가진 앱 인스턴스만 바꿉니다. 같은 앱을 하나 더 띄우면 그 창에서는 바꿀 수 없다고 안내하고 `policy change refused reason=not_socket_owner`를 남깁니다. 소켓을 넘겨받을 때, 탭을 열 때, 도우미의 상태 확인·증명 때, 설정을 바꾸기 직전에 파일이 자신이 마지막으로 읽거나 쓴 뒤 바뀌었으면 다시 읽습니다(`policy adopt reason=external_change`). 그래서 이미 연결된 도우미에도 다른 인스턴스가 저장한 철회·끄기가 바로 적용됩니다. 파일을 쓴 직후 다시 읽어 방금 쓴 내용일 때만 그 상태를 기억하고, 아니면 다음 확인에서 다시 읽습니다.
 
-승인을 알고 있던 상태에서 파일이 사라졌거나 읽을 수 없으면 승인 없음·받기 꺼짐으로 보고, 철회한 키는 계속 철회 상태로 둡니다. 읽을 수 없는 파일은 앱이 덮어쓰지 않고 탭에 안내하며, 다시 읽히면 그 내용을 채택합니다. 이때 끊긴 도우미는 철회로 보지 않고 다시 신호를 받습니다. 저장하지 못한 사용자의 거부(전체 받기 끄기, 앱별 받기 끄기, 승인 철회)는 이 인스턴스에서 바로 적용되고, 파일을 다시 읽을 때 그 내용 위에 다시 적용해 저장합니다. 파일을 읽을 수 없는 동안 사용자가 전체 받기를 켜면 승인 목록을 비운 새 설정으로 파일을 바꿉니다. 화면 잠금과 콘솔 사용자 전환은 따로 추적해 둘 다 풀렸을 때만 받기를 다시 엽니다.
+승인을 알고 있던 상태에서 파일이 사라졌거나 읽을 수 없으면 승인 없음·받기 꺼짐으로 보고, 철회한 키는 계속 철회 상태로 둡니다. 철회는 되돌릴 수 없으므로, 이 실행이 아는 철회는 파일을 다시 읽을 때마다 그 위에 다시 적용합니다. 철회 전에 만든 옛 사본이 되돌아와도 철회한 앱은 다시 연결되지 않고, 앱은 철회를 넣어 파일을 다시 저장합니다. 읽을 수 없는 파일은 앱이 덮어쓰지 않고 탭에 안내하며, 다시 읽히면 그 내용을 채택합니다. 이때 끊긴 도우미는 철회로 보지 않고 다시 신호를 받습니다. 저장하지 못한 사용자의 거부(전체 받기 끄기, 앱별 받기 끄기, 승인 철회)는 이 인스턴스에서 바로 적용되고, 파일을 다시 읽을 때 그 내용 위에 다시 적용해 저장합니다. 파일을 읽을 수 없는 동안 사용자가 전체 받기를 켜면 승인 목록을 비운 새 설정으로 파일을 바꿉니다. 화면 잠금과 콘솔 사용자 전환은 따로 추적해 둘 다 풀렸을 때만 받기를 다시 엽니다.
 
 이전 빌드(#13 통합 브랜치, 배포된 적 없음)는 `agent-clients.json`을 썼습니다. 이 파일은 가져오지 않으므로 그 빌드에서 승인한 앱은 한 번 다시 승인해야 하며, 이전 빌드를 함께 띄워도 서로 다른 파일을 써서 철회나 끄기가 되살아나지 않습니다. 저장하지 못한 거부는 다음 확인(도우미 상태 확인, 탭 열기, 설정 변경) 때 다시 저장을 시도합니다. 읽을 수 없는 파일을 이번 클릭에서 처음 발견했다면 받기를 켜지 않고 먼저 안내하며, 다시 켜야 빈 목록으로 바꿉니다.
 

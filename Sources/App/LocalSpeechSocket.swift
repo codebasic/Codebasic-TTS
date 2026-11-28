@@ -2,7 +2,8 @@ import Foundation
 import Darwin
 import CryptoKit
 
-/// Single-login, opt-in IPC. No text is logged or persisted by this bridge.
+/// Single-login, opt-in IPC. No text is logged or persisted by this bridge; each
+/// request logs its result, the peer process and the text length only.
 final class LocalSpeechSocket {
     private let queue = DispatchQueue(label: "com.codebasic.tts.local-speech")
     private var fd: Int32 = -1
@@ -74,12 +75,20 @@ final class LocalSpeechSocket {
             if b == 10 { break }; buffer.append(b)
         }
         var status = "invalid"
+        var length = 0
+        defer {
+            var pid: pid_t = 0
+            var size = socklen_t(MemoryLayout<pid_t>.size)
+            let peer = getsockopt(client, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 ? String(pid) : "unknown"
+            Log.agent.info("[AGENT-SPEECH] request pid=\(peer, privacy: .public) result=\(status, privacy: .public) len=\(length, privacy: .public)")
+        }
         if buffer.count < 25 * 1024,
            let object = try? JSONSerialization.jsonObject(with: Data(buffer)) as? [String: Any],
            object.count == 2, let text = object["text"] as? String, let key = object["idempotency_key"] as? String,
            text.utf8.count <= 4096, !text.contains("\0"), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            !key.isEmpty, key.utf8.count <= 128,
            key.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 46 || $0 == 95 }) {
+            length = text.count
             let semaphore = DispatchSemaphore(value: 0)
             let deadline = DispatchTime.now() + .milliseconds(1000)
             let lock = NSLock()

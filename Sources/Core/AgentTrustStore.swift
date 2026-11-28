@@ -135,6 +135,7 @@ final class AgentTrustStore {
     /// knew approvals: nothing is trusted and receipt is off. The user's denials
     /// not yet saved are applied again on top of what is read.
     func adoptDisk() {
+        let known = file.revoked
         let disk = Self.readDisk(url)
         guard case .loaded(let loaded, let stamp) = disk else {
             if case .unreadable(let stamp) = disk {
@@ -159,15 +160,17 @@ final class AgentTrustStore {
         closedByDisk = false
         diskStamp = stamp
         needsAdopt = false
-        guard !pending.isEmpty else {
-            file = loaded
-            return
-        }
+        // Revocations are never undone (a revoked key cannot be approved again),
+        // so every revocation this run knows is kept, also over a restored older
+        // copy that predates it. Receipt choices are not merged this way: the user
+        // may have turned receipt back on through another instance in between.
         var merged = loaded
+        for keyID in known where !Self.holds(merged, .revoke(keyID)) { Self.apply(.revoke(keyID), to: &merged) }
         for denial in pending { Self.apply(denial, to: &merged) }
         guard merged != loaded else {
-            // The file already says what the user asked for, except one app's off
-            // for a row it does not have: that stays for when the row comes back.
+            // The file already says what the user asked for (or nothing is
+            // pending), except one app's off for a row it does not have: that
+            // stays for when the row comes back.
             file = loaded
             // A file this run re-created never settles pending denials.
             if !recreated { pending.removeAll { Self.holds(loaded, $0) } }
