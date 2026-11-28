@@ -63,3 +63,17 @@ def sign(path, identifier, certificate=False, runtime=True, entitlements=None):
         arguments += ["--entitlements", str(entitlements)]
     subprocess.run([*arguments, str(path)], check=True, timeout=60, stderr=subprocess.DEVNULL)
     subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(path)], check=True, timeout=30)
+
+
+def approve(server, client):
+    """Since per-app approval (#13), turning receipt on no longer pairs a new
+    agent app: its request has to be approved, as the user would in the Agent tab.
+    Approves `client`'s pending request and returns its status afterwards."""
+    import json
+    state = client.status()
+    if state != "approval_required":
+        return state
+    pending = json.loads(server("requests"))
+    assert len(pending) == 1, pending
+    assert server("approve " + pending[0]["id"]) == "ok"
+    return client.status()

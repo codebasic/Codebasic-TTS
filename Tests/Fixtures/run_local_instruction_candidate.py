@@ -85,7 +85,8 @@ with tempfile.TemporaryDirectory(prefix="i", dir=build) as temp:
     fs.sign(binary, fs.APP_ID, certificate=True, runtime=False)
     signed = subprocess.run(["/usr/bin/codesign", "-dr", "-", str(binary)],
                            check=True, capture_output=True, text=True, timeout=10)
-    anchor = re.search(r'certificate\s+leaf\s*=\s*H["\']?([a-fA-F0-9]{40})', signed.stdout + signed.stderr)
+    # A self-signed certificate is its own root, so some signers state it as "root".
+    anchor = re.search(r'certificate\s+(?:leaf|root)\s*=\s*H["\']?([a-fA-F0-9]{40})', signed.stdout + signed.stderr)
     if anchor is None:
         raise RuntimeError("The probe has no certificate leaf; set CODESIGN_IDENTITY to a certificate identity")
     env["CODEBASIC_TTS_SIGNER_SHA1"] = anchor.group(1)

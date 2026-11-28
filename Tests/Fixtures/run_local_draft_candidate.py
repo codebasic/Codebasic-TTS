@@ -130,15 +130,20 @@ def main(preview):
                                                stderr=subprocess.DEVNULL, timeout=12)
             assert plistlib.loads(embedded) == marker
 
-        def launch(path, *args):
-            return subprocess.Popen([str(root/path),*args], cwd=root, env=env, stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # Two sessions of one agent app share its key only when the app is a registered,
+        # certificate-signed host (#13); an unverified host gets a key per helper process.
+        from run_agent_app_connections import build_hosts
+        hosts = build_hosts(root, compile_env)
+
+        def launch(path, *args, host=None):
+            return subprocess.Popen([*([str(hosts[host])] if host else []), str(root/path), *args], cwd=root, env=env,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
         # Expected hash is absolute; socket address remains relative to this isolated fixture.
         # No PIN environment, PID arguments, or manually prepared sockets are given to clients.
         process = []
-        def start(name, *args):
-            proc = launch(name, *args)
+        def start(name, *args, host=None):
+            proc = launch(name, *args, host=host)
             process.append(proc)
             return proc
 
@@ -150,7 +155,21 @@ def main(preview):
         def status(client):
             return rpc(client, "tools/call", {"name":"tts_agent_status"})["structuredContent"]["status"]
 
-        a, b, other, entitled_helper = [start(name) for name in ("helper", "helper", "other", "entitled-helper")]
+        def approved(server, client):
+            """Receipt on no longer pairs a new agent app (#13): approve its request,
+            as the user would in the Agent tab, and return its status afterwards."""
+            state = status(client)
+            if state != "approval_required":
+                return state
+            pending = json.loads(command(server, "requests"))
+            # A directly started helper is matched by PID; a launched one is the only request.
+            pending = [r for r in pending if r["pid"] == client.pid] or pending
+            assert len(pending) == 1, pending
+            assert command(server, "approve " + pending[0]["id"]) == "ok"
+            return status(client)
+
+        a, b = start("helper", host="A"), start("helper", host="A")
+        other, entitled_helper = start("other"), start("entitled-helper")
         try:
             for h in a,b,other,entitled_helper: initialize(h, server_name)
             assert status(a) == "app_unavailable"
@@ -161,7 +180,7 @@ def main(preview):
                 product_ipc = "codebasic-tts-mcp-" + str(os.getuid())
                 product_server = start_server("product-server", "product-helper", directory=product_ipc)
                 assert command(product_server, "pair") == "ok" and command(product_server, "enable") == "ok"
-                assert status(product) == "receiving_only" and status(a) == "app_unavailable"
+                assert approved(product_server, product) == "receiving_only" and status(a) == "app_unavailable"
                 rejected = start_server(helper="wrong-id")
                 wrong_id = start("wrong-id")
                 initialize(wrong_id, server_name)
@@ -171,7 +190,7 @@ def main(preview):
                 assert command(rejected, "end") == "ok"
                 local = start_server()
                 assert command(local, "pair") == "ok" and command(local, "enable") == "ok"
-                assert status(a) == status(product) == "receiving_only"
+                assert approved(local, a) == status(product) == "receiving_only"
                 assert call(a,"submit_tts_draft",idempotency_key="cross",display_text="synthetic preview")["structuredContent"]["status"] == "accepted"
                 assert json.loads(command(local, "snapshot"))["editor"] == "synthetic preview"
                 assert json.loads(command(product_server, "snapshot"))["editor"] == ""
@@ -217,7 +236,7 @@ def main(preview):
             assert command(server, "enable") == "ok"
             assert status(other) == "app_unavailable" # same leaf/ID, wrong helper hash
             assert json.loads(command(server, "snapshot"))["waiting"]
-            assert status(a) == "receiving_only" # no profile or instruction read
+            assert approved(server, a) == "receiving_only" # no profile or instruction read
             assert status(b) == "other_agent"
             unselected = command(server, "save-new-instruction")
             assert unselected != "no" and status(a) == "receiving_only"
@@ -309,7 +328,8 @@ def main(preview):
             print("fixed deletion: edited selection clears on deletion, generic draft opens and stale linked draft is refused")
 
             assert command(server, "disable") == "ok"
-            assert status(a) == "approval_required" and call(a,"submit_tts_draft",**plain)["isError"]
+            # Receipt off keeps the approval; the app reports "disabled" (#31 receipt choice).
+            assert status(a) == "disabled" and call(a,"submit_tts_draft",**plain)["isError"]
             assert command(server, "enable") == "ok"
             assert call(a,"submit_tts_draft",**plain)["structuredContent"]["status"] == "duplicate"
             assert command(server, "close-tab 0") == "ok"
@@ -327,7 +347,7 @@ def main(preview):
             assert status(a) == "approval_required"
             assert not json.loads(command(server, "snapshot"))["paired"]
             assert call(a,"submit_tts_draft",**draft)["isError"]
-            assert command(server,"enable") == "ok" and status(a) == "receiving_only"
+            assert command(server,"enable") == "ok" and approved(server, a) == "receiving_only"
             assert call(a,"submit_explanation_draft",**fields)["isError"] # old proof cannot authorize a new instance
             for index in range(6):
                 args = {"idempotency_key":f"cap-{index}","display_text":f"합성 문서 {index}"}
@@ -353,7 +373,7 @@ def main(preview):
             assert call(b,"submit_tts_draft",**draft)["isError"]
             assert not json.loads(command(server,"snapshot"))["paired"]
             assert not json.loads(command(server,"snapshot"))["receiving"]
-            assert command(server, "enable") == "ok" and status(b) == "receiving_only"
+            assert command(server, "enable") == "ok" and approved(server, b) == "receiving_only"
             assert status(a) == "other_agent"
             stop(b)
             assert status(a) == "approval_required"
@@ -365,7 +385,7 @@ def main(preview):
             for select_other in (False, True):
                 server = start_server()
                 assert command(server, "pair") == "ok" and command(server, "enable") == "ok"
-                assert status(a) == "receiving_only"
+                assert approved(server, a) == "receiving_only"
                 if select_other:
                     assert command(server, "select-alternate") == "ok"
                     assert call(a,"get_tts_instructions")["structuredContent"]["profile"] == "continue"
@@ -377,19 +397,19 @@ def main(preview):
 
             server = start_server()
             assert command(server, "pair") == "ok" and command(server, "enable") == "ok"
-            assert status(a) == "receiving_only" and command(server, "select") == "ok"
+            assert approved(server, a) == "receiving_only" and command(server, "select") == "ok"
             assert command(server, "delete") == "ok" and status(a) == "receiving_only"
             assert command(server, "end") == "ok"
 
             server = start_server()
             assert command(server, "pair") == "ok" and command(server, "select") == "ok"
             assert command(server, "delete") == "ok"
-            assert command(server, "enable") == "ok" and status(a) == "receiving_only"
+            assert command(server, "enable") == "ok" and approved(server, a) == "receiving_only"
             assert command(server, "end") == "ok"
 
             server = start_server()
             assert command(server, "pair") == "ok" and command(server, "enable") == "ok"
-            assert status(a) == "receiving_only"
+            assert approved(server, a) == "receiving_only"
             for index in range(128):
                 if index and index % 6 == 0:
                     assert command(server, "disable") == "ok" and command(server, "enable") == "ok"

@@ -26,6 +26,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="t", dir=BUILD) as temp:
         root = Path(temp)
         build(root)
+        # A certificate-signed launcher is a registered agent app: its approval
+        # survives the app restarts below (#13). An unverified one lasts one run.
+        from run_agent_app_connections import build_hosts
+        hosts = build_hosts(root, fs.compile_env(root, BUILD / "module-cache"))
         ipc = "codebasic-tts-mcp-" + str(os.getuid())
         server_env = fs.env(root)
         client_env = fs.env(root)
@@ -42,7 +46,7 @@ def main():
         server = a = None
         try:
             # Before any app is running or anything is approved: the format is still readable.
-            a = Session(helper, slot, cwd=root, env=client_env)
+            a = Session(helper, slot, launcher=[str(hosts["A"])], cwd=root, env=client_env)
             listed = {tool["name"]: tool for tool in a._request("tools/list", {})[1]["result"]["tools"]}
             guide = a.guide()
             assert a.status() == "app_unavailable"
@@ -60,7 +64,8 @@ def main():
             ok("guide: readable with no app and no approval; fields, required sets and descriptions equal tools/list; examples fit the schema; nothing of the user's in it")
 
             server = app()
-            assert server("enable") == "ok" and a.status() == "receiving_only"
+            # Receipt on, then the one approval a new agent app needs (#13).
+            assert server("enable") == "ok" and fs.approve(server, a) == "receiving_only"
             assert a.guide() == guide and server.snapshot()["tabs"] == [] and a.status() == "receiving_only"
 
             # The guide's own plain example, sent as written.

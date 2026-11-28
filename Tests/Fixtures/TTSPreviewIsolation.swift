@@ -14,7 +14,8 @@ import Foundation
 
         precondition(TTSRuntime.isPreview && TTSRuntime.appID == TTSRuntime.productionAppID + ".preview")
         precondition(TTSRuntime.helperID == TTSRuntime.appID + ".agent-helper" && Log.subsystem == TTSRuntime.appID)
-        precondition(TTSRuntime.socketDirectory(uid: 501) == "/private/tmp/codebasic-tts-preview-mcp-501")
+        // TTS_FIXTURE_HOME keeps sockets relative to the fixture root; the preview prefix is what matters.
+        precondition(TTSRuntime.socketDirectory(uid: 501) == "codebasic-tts-preview-mcp-501")
         precondition(LocalApprovedSocket.defaultDirectory == TTSRuntime.socketDirectory)
         precondition(preview.path == Secrets.appSupportDir && preview.path == production.path + " Preview")
         precondition(!fm.fileExists(atPath: preview.path))
@@ -24,7 +25,7 @@ import Foundation
         delegate.syntheticPreviewMenu()
         let menu = application.mainMenu?.items.first?.submenu
         precondition(menu?.title == TTSRuntime.displayName)
-        precondition(menu?.item(withTitle: "외부 대본 받기 허용 (이번 실행)") != nil)
+        precondition(menu?.item(withTitle: "외부 대본 전체 받기") != nil)
         precondition(menu?.item(withTitle: "로컬 MCP 음성 입력 허용 (이번 실행)") == nil)
         precondition(menu?.item(withTitle: "로컬 MCP 지시 공유 (이번 실행)…") == nil)
         precondition(menu?.item(withTitle: "설정…") == nil)

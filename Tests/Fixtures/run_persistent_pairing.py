@@ -120,6 +120,10 @@ def main(real_idle):
     with tempfile.TemporaryDirectory(prefix="p", dir=BUILD) as temp:
         root = Path(temp)
         build(root)
+        # Approval that survives restarts needs a registered (certificate-signed) agent
+        # app; an unverified launcher's approval lasts one run (#13).
+        from run_agent_app_connections import build_hosts
+        hosts = build_hosts(root, fs.compile_env(root, BUILD / "module-cache"))
         ipc = "codebasic-tts-mcp-" + str(os.getuid())
         trust = root / "agent-clients.json"
         server_env = fs.env(root)
@@ -129,7 +133,7 @@ def main(real_idle):
         opened = []
 
         def client(slot=slot_a, binary=helper, launcher=None):
-            session = Session(binary, slot, launcher=launcher, cwd=root, env=client_env)
+            session = Session(binary, slot, launcher=launcher or [str(hosts["A"])], cwd=root, env=client_env)
             opened.append(session)
             return session
 
@@ -152,7 +156,8 @@ def main(real_idle):
             assert a.send("before-approval", "승인 전 대본")["outcome"] == "rejected" and server.documents() == []
             clicks = 0
             assert server("enable") == "ok"; clicks += 1
-            assert a.status() == "receiving_only"
+            # A new agent app needs one approval in the Agent tab (#13).
+            assert fs.approve(server, a) == "receiving_only"; clicks += 1
             shot = server.snapshot()
             assert shot["persistent"] and shot["trusted"] == [slot_a] and shot["auto"] and shot["hosts"][0]
             assert trust.stat().st_mode & 0o777 == 0o600
@@ -241,9 +246,10 @@ def main(real_idle):
             ok("screen lock (controller hook): refused while locked, same pairing re-proved and resumed after unlock")
 
             fresh(server)
-            b = client(slot_b)
+            # A different key is a different agent app now (#13): host B, not a second slot of A.
+            b = client(slot_b, launcher=[str(hosts["B"])])
             assert a.status() == "receiving_only"
-            assert b.status() == "other_agent" and b.send("b-1", "다른 키 대본")["outcome"] == "rejected"
+            assert b.status() == "approval_required" and b.send("b-1", "다른 키 대본")["outcome"] == "rejected"
             a.close()
             time.sleep(0.3)
             assert b.status() == "approval_required" and server.snapshot()["awaiting"] == slot_b
