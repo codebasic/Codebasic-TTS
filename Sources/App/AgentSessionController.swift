@@ -4,6 +4,7 @@ import os
 import CoreFoundation
 import Darwin
 import Foundation
+import notify
 import Security
 
 /// The UI's name is descriptive only. The authenticated principal is the client
@@ -108,6 +109,8 @@ import Security
         let client: UUID
         let persistent: Bool
         let label: String
+        /// The approved key this live process proved.
+        let keyID: String
         let peer: LocalInstructionPeer
         let hostPath: String?
         let host: String?
@@ -149,6 +152,30 @@ import Security
     @Published private(set) var trusted: [AgentTrustedClient] = []
     @Published private(set) var autoReceive = false
     @Published private(set) var locked = false
+    /// `off` only after the user turned receipt off; opening the Agent tab then
+    /// leaves it off.
+    @Published private(set) var receiptChoice: AgentReceiptChoice = .auto
+    /// Receipt was saved as off by a version that could not tell why. Shown until the
+    /// user turns receipt on or off.
+    @Published private(set) var legacyReceiptOff = false
+    @Published private(set) var pairingActive = false
+    /// The approvals file exists but cannot be read; nothing is trusted.
+    var policyUnreadable: Bool { trust.readFailed }
+    /// The Agent tab is selected and its window is on screen.
+    @Published private(set) var presenceOpen = false
+    /// The tab has been open for a while and no helper has shown up.
+    @Published private(set) var noAgentSession = false
+
+    struct Attempt {
+        let at: Date
+        let result: String
+    }
+    /// The latest reconnect result per remembered app, as the app saw it. Memory only.
+    @Published private(set) var lastAttempts: [UUID: Attempt] = [:]
+    private var readySequence = 0
+    private var lockReasons: Set<String> = []
+    private var noSessionTask: Task<Void, Never>?
+    private let noSessionDelay: Duration
     private let trust: AgentTrustStore
     private var context: ReceiveContext?
     private var challenges: [Challenge] = []
@@ -170,14 +197,18 @@ import Security
     init(directory: String = LocalApprovedSocket.defaultDirectory,
          bundledHelper: @escaping () -> Data? = AgentPeerSigning.bundledHelperHash,
          selectionWaiting: Duration = .seconds(90),
+         noSessionDelay: Duration = .seconds(5),
          trust: AgentTrustStore = AgentTrustStore(
-            url: TTSRuntime.applicationSupport().appendingPathComponent("agent-clients.json"))) {
+            url: TTSRuntime.applicationSupport().appendingPathComponent("agent-approvals.json"))) {
         self.directory = directory
         self.bundledHelper = bundledHelper
         self.selectionWaiting = selectionWaiting
+        self.noSessionDelay = noSessionDelay
         self.trust = trust
         trusted = trust.clients
         autoReceive = trust.autoReceive
+        receiptChoice = trust.receiptChoice
+        legacyReceiptOff = trust.legacyReceiptOff
         refreshConnections()
     }
 
@@ -185,7 +216,9 @@ import Security
     /// without a click, so the app sets it at launch.
     func configure(current: @escaping @MainActor (String) -> AgentInstructionSnapshot?,
                    workspace: ExplanationDraftWorkspace) {
+        let first = context == nil
         context = ReceiveContext(current: current, workspace: workspace)
+        if first { postReady("configure") }
     }
 
     @discardableResult
@@ -239,12 +272,19 @@ import Security
             return false
         }
         pairingSocket = socket
+        pairingActive = true
+        // Another instance may have held the socket until now and changed approvals.
+        adoptStoreAfterTakeover()
+        if status == LocalApprovedSocket.unknownPathMessage || status.hasPrefix("다른 앱 인스턴스")
+            || status.hasPrefix("다른 Codebasic TTS가") { status = "" }
+        postReady("launch")
         return true
     }
 
     /// Quitting drops live leases while preserving the user's saved choices.
     func stopPairing() {
         pairingSocket?.stop(); pairingSocket = nil
+        pairingActive = false
         clearApprovals()
         for client in Array(bindings.keys) { dropBinding(client, keepSelection: false) }
     }
@@ -253,6 +293,7 @@ import Security
         let receivingPairs = bindings.values.filter { $0.receipt != nil }
         let hasReceipt = !receivingPairs.isEmpty
         if receiving != hasReceipt { receiving = hasReceipt }
+        if noAgentSession, !bindings.isEmpty { noAgentSession = false }
         context?.workspace.setReceiver(receivingPairs.first?.pair.peer.pid)
         let remembered = trusted.map { record in
             let live = bindings[record.id]
@@ -282,9 +323,13 @@ import Security
     }
 
     private func dropIfGone() {
+        var dropped = false
         for (client, binding) in Array(bindings) where LocalInstructionPeer.current(pid: binding.pair.peer.pid) != binding.pair.peer {
             dropBinding(client, keepSelection: binding.pair.persistent)
+            dropped = true
         }
+        // Found here before the exit watcher fired: wake a waiting session the same way.
+        if dropped { postReady("binding_drop") }
         for request in approvalRequests where LocalInstructionPeer.current(pid: request.claim.peer.pid) != request.claim.peer {
             removeApproval(request.id)
         }
@@ -306,6 +351,9 @@ import Security
 
     private func connectionStatus(for peer: LocalInstructionPeer) -> [String: String] {
         dropIfGone()
+        // A bound helper asks for status before each receive or share, so an
+        // approval or receipt change saved by another writer applies here.
+        adoptIfChanged()
         if locked { return ["status": "locked"] }
         if blockedPeers.contains(peer) { return ["status": "revoked"] }
         guard let binding = binding(for: peer) else { return ["status": "identify"] }
@@ -346,6 +394,8 @@ import Security
         dropIfGone()
         if locked { return ["status": "locked"] }
         if blockedPeers.contains(peer) { return ["status": "revoked"] }
+        adoptIfChanged()
+        if blockedPeers.contains(peer) { return ["status": "revoked"] }
         if let binding = binding(for: peer) { return bound(binding) }
         let lookup = trust.lookup(keyID: claim.keyID, host: claim.host ?? "")
         let outcome: [String: String]
@@ -364,6 +414,9 @@ import Security
             outcome = ["status": requestApproval(claim, leaf: leaf, helperHash: helperHash)]
         }
         Self.logConnect(claim: claim, lookup: lookup, result: outcome["status"] ?? "?")
+        if case .trusted(let record) = lookup {
+            lastAttempts[record.id] = Attempt(at: Date(), result: outcome["status"] ?? "?")
+        }
         return outcome
     }
 
@@ -421,6 +474,7 @@ import Security
 
     @discardableResult
     func approve(_ id: UUID) -> Bool {
+        guard ownsPolicy() else { return false }
         dropIfGone()
         guard let request = approvalRequests.first(where: { $0.id == id }),
               autoReceive, !locked, context != nil else { return false }
@@ -436,7 +490,11 @@ import Security
             switch trust.lookup(keyID: claim.keyID, host: host) {
             case .trusted(let record):
                 client = record.id
-                guard bindings[client] == nil, trust.setReceiptEnabled(true, for: client) else { return false }
+                guard bindings[client] == nil else { return false }
+                guard trust.setReceiptEnabled(true, for: client) else {
+                    adoptStoreAfterTakeover()
+                    return false
+                }
             default:
                 do {
                     let record = try trust.trust(publicKey: claim.publicKey, label: claim.label, host: host)
@@ -452,6 +510,9 @@ import Security
                 } catch {
                     status = "이 에이전트의 승인을 저장하지 못했습니다. 기억한 연결과 저장 공간을 확인하세요."
                     Log.agent.error("[AGENT-CONN] approve host=\(host, privacy: .public) result=store_failed error=\(String(describing: error), privacy: .public)")
+                    // A replaced key stays revoked even though the new one was not
+                    // saved: its live lease and share end now.
+                    adoptStoreAfterTakeover()
                     return false
                 }
             }
@@ -479,12 +540,14 @@ import Security
         let usedSlots = Set(bindings.values.map { $0.pair.slot })
         guard let slot = (0..<AgentTrustStore.maxClients).first(where: { !usedSlots.contains($0) }),
               bindings[client] == nil, LocalInstructionPeer.current(pid: peer.pid) == peer else { return nil }
-        let next = Pair(client: client, persistent: claim.host != nil, label: label, peer: peer,
+        let next = Pair(client: client, persistent: claim.host != nil, label: label, keyID: claim.keyID, peer: peer,
                         hostPath: peer.parentExecutable(), host: claim.host, slot: slot, leaf: leaf, helperHash: helperHash)
         let watcher = DispatchSource.makeProcessSource(identifier: peer.pid, eventMask: .exit, queue: .main)
         watcher.setEventHandler { [weak self] in
             guard let self, self.bindings[client]?.pair.id == next.id else { return }
             self.dropBinding(client, keepSelection: next.persistent)
+            // Another session of the same app may have been told other_agent.
+            self.postReady("binding_drop")
         }
         let binding = Binding(pair: next, watch: watcher)
         bindings[client] = binding
@@ -632,21 +695,185 @@ import Security
     @discardableResult
     func enableReceive(current: @escaping @MainActor (String) -> AgentInstructionSnapshot?,
                        workspace: ExplanationDraftWorkspace) -> Bool {
-        guard !locked, startPairing(), setAutoReceive(true) else { return false }
+        configure(current: current, workspace: workspace)
+        guard turnOnReceive(byUser: true, reason: "user") else { return false }
         // Turning receipt back on by hand starts every client's allowance over.
         rates.removeAll()
-        configure(current: current, workspace: workspace)
-        dropIfGone()
-        for binding in bindings.values { _ = activateReceive(binding) }
-        refreshConnections()
         return true
     }
 
-    private func setAutoReceive(_ value: Bool) -> Bool {
-        let saved = trust.setAutoReceive(value)
+    private func turnOnReceive(byUser: Bool, reason: String) -> Bool {
+        // Recorded before taking the socket over, which reads the file again.
+        let wasUnreadable = trust.readFailed
+        guard !locked, startPairing() else { return false }
+        adoptIfChanged()
+        // Turning receipt on over an unreadable file starts a new, empty list. If
+        // this click is what found the file unreadable, show that first and let
+        // the user decide with the next click.
+        if byUser, trust.readFailed, !wasUnreadable {
+            status = "저장된 승인 파일을 읽을 수 없습니다. 다시 켜면 승인 목록을 비운 새 설정으로 바꿉니다."
+            Log.agent.info("[AGENT-CONN] receipt choice=\(self.receiptChoice.rawValue, privacy: .public) skip reason=policy_unreadable")
+            return false
+        }
+        guard setAutoReceive(true, byUser: byUser) else {
+            // The store may have read a changed file; apply it to live leases.
+            adoptStoreAfterTakeover()
+            return false
+        }
+        if byUser, !trust.hasUnsavedDenials { status = "" }
+        Log.agent.info("[AGENT-CONN] receipt choice=\(self.receiptChoice.rawValue, privacy: .public) set=on reason=\(reason, privacy: .public)")
+        dropIfGone()
+        for binding in bindings.values { _ = activateReceive(binding) }
+        refreshConnections()
+        postReady(byUser ? "receipt_on" : reason)
+        return true
+    }
+
+    private func setAutoReceive(_ value: Bool, byUser: Bool = true) -> Bool {
+        let saved = trust.setAutoReceive(value, byUser: byUser)
         if !saved { status = "대본 받기 설정을 저장하지 못했습니다." }
         if saved || !value { autoReceive = value }
+        receiptChoice = trust.receiptChoice
+        legacyReceiptOff = trust.legacyReceiptOff
         return saved
+    }
+
+    /// The Agent tab opened or closed. Opening it is the user's sign to be
+    /// connected: receipt turns on unless the user turned it off, and live helpers
+    /// are asked to prove themselves again. Closing it changes nothing; approved
+    /// apps keep sending while the window is closed.
+    func setPresence(_ open: Bool, detail: String = "") {
+        guard presenceOpen != open else { return }
+        presenceOpen = open
+        Log.agent.info("[AGENT-CONN] presence state=\(open ? "open" : "closed", privacy: .public) \(detail, privacy: .public)")
+        noSessionTask?.cancel(); noSessionTask = nil
+        noAgentSession = false
+        guard open else { return }
+        connectForPresence()
+        scheduleNoSessionCheck()
+    }
+
+    private func scheduleNoSessionCheck() {
+        noSessionTask?.cancel()
+        let delay = noSessionDelay
+        noSessionTask = Task { [weak self] in
+            do { try await ContinuousClock().sleep(for: delay) } catch { return }
+            guard let self, self.presenceOpen else { return }
+            self.noAgentSession = self.bindings.isEmpty && self.approvalRequests.isEmpty
+            if self.noAgentSession {
+                Log.agent.info("[AGENT-CONN] presence no_session after_ms=\(Int(delay / .milliseconds(1)), privacy: .public)")
+            }
+        }
+    }
+
+    /// What opening the tab does; also run by the tab's retry button.
+    private func connectForPresence() {
+        let before = readySequence
+        if pairingSocket == nil { _ = startPairing() }
+        adoptIfChanged()
+        if !autoReceive {
+            if locked {
+                Log.agent.info("[AGENT-CONN] receipt choice=\(self.receiptChoice.rawValue, privacy: .public) skip reason=locked")
+            } else if receiptChoice == .off {
+                Log.agent.info("[AGENT-CONN] receipt choice=off skip reason=\(self.legacyReceiptOff ? "migration" : "user_off", privacy: .public)")
+            } else if context != nil, turnOnReceive(byUser: false, reason: "tab_open") {
+                return   // already posted the ready signal
+            }
+        }
+        // Taking the socket over just now already woke every helper.
+        if readySequence == before { postReady("tab_open") }
+    }
+
+    /// The tab's "다시 시도" after the pairing socket could not start.
+    func retryPairing() {
+        guard startPairing() else { return }
+        noAgentSession = false
+        if presenceOpen {
+            connectForPresence()
+            scheduleNoSessionCheck()
+        }
+    }
+
+    /// Only the instance holding the pairing socket changes approvals or receipt.
+    /// A second instance shows them but cannot write over the holder's file.
+    private func ownsPolicy() -> Bool {
+        // The previous holder may have quit since; take the socket over if free.
+        if pairingSocket == nil { _ = startPairing() }
+        guard pairingSocket != nil else {
+            status = "다른 Codebasic TTS가 에이전트 연결을 관리하고 있어 이 창에서는 바꿀 수 없습니다."
+            Log.agent.info("[AGENT-CONN] policy change refused reason=not_socket_owner")
+            return false
+        }
+        adoptIfChanged()
+        return true
+    }
+
+    /// Something other than this instance wrote the approvals file.
+    private func adoptIfChanged() {
+        guard trust.changedOnDisk else { return }
+        Log.agent.info("[AGENT-CONN] policy adopt reason=external_change")
+        adoptStoreAfterTakeover()
+    }
+
+    /// Adopts what the previous socket holder saved: a revoked or forgotten app
+    /// loses any live lease, and receipt turned off there stays off here.
+    private func adoptStoreAfterTakeover() {
+        let wasFailed = trust.readFailed
+        let priorKeys = Dictionary(trust.clients.map { ($0.id, $0.keyID) }, uniquingKeysWith: { first, _ in first })
+        trust.adoptDisk()
+        // A remembered instruction choice belongs to the key that was approved
+        // when it was made; a removed or replaced key does not inherit it.
+        let keys = Dictionary(trust.clients.map { ($0.id, $0.keyID) }, uniquingKeysWith: { first, _ in first })
+        for chosen in Set([instructionClient, remembered?.client].compactMap { $0 })
+        where priorKeys[chosen] != nil && keys[chosen] != priorKeys[chosen] {
+            if instructionClient == chosen {
+                clearSelection(for: chosen, keepSelection: false)
+                instructionClient = nil
+            }
+            if remembered?.client == chosen { remembered = nil }
+            receiptKeys[chosen] = nil
+        }
+        let wasOn = autoReceive
+        trusted = trust.clients
+        autoReceive = trust.autoReceive
+        receiptChoice = trust.receiptChoice
+        legacyReceiptOff = trust.legacyReceiptOff
+        for (client, binding) in Array(bindings) where binding.pair.persistent {
+            guard let record = trust.clients.first(where: { $0.id == client }),
+                  record.keyID == binding.pair.keyID else {
+                // An unreadable file is not a revocation: the helper may connect
+                // again once the file can be read.
+                if !trust.readFailed { block(binding.pair.peer) }
+                dropBinding(client, keepSelection: false)
+                continue
+            }
+            if !record.receiptEnabled {
+                binding.receiptEnabled = false
+                clearSelection(for: client, keepSelection: false)
+                stopReceipt(binding)
+            }
+        }
+        if wasOn, !autoReceive {
+            clearApprovals()
+            for binding in bindings.values { stopReceipt(binding) }
+            clearSelection()
+            instructionScope = nil
+            note(.notSelected)
+        } else if !wasOn, autoReceive {
+            for binding in bindings.values { _ = activateReceive(binding) }
+        }
+        refreshConnections()
+        if wasFailed, !trust.readFailed { postReady("policy_readable") }
+    }
+
+    /// Wakes every live helper of this app. Only sent when a helper could
+    /// actually connect now.
+    private func postReady(_ reason: String) {
+        guard pairingSocket != nil, context != nil, autoReceive, !locked else { return }
+        readySequence += 1
+        let name = AgentPairing.readyNotification(appID: AgentPeerSigning.appID)
+        let result = notify_post(name)
+        Log.agent.info("[AGENT-CONN] ready post reason=\(reason, privacy: .public) seq=\(self.readySequence, privacy: .public) result=\(result == 0 ? "ok" : String(result), privacy: .public)")
     }
 
     @discardableResult
@@ -659,9 +886,11 @@ import Security
     }
 
     func disableReceive() {
+        guard ownsPolicy() else { return }
         clearApprovals()
         status = ""
         _ = setAutoReceive(false)
+        Log.agent.info("[AGENT-CONN] receipt choice=off set=off reason=user")
         for binding in bindings.values { stopReceipt(binding) }
         clearSelection()
         instructionScope = nil
@@ -671,11 +900,20 @@ import Security
     }
 
     /// Unlocking leaves each receipt stopped until the remembered peer proves its key.
-    func setLocked(_ value: Bool) {
+    /// Screen lock and an inactive console session are separate reasons; receipt
+    /// resumes only when neither holds.
+    func setLocked(_ value: Bool, reason: String = "screen") {
+        if value { lockReasons.insert(reason) } else { lockReasons.remove(reason) }
+        let value = !lockReasons.isEmpty
         guard locked != value else { return }
         locked = value
         defer { refreshConnections() }
-        guard value else { status = ""; return }
+        guard value else {
+            status = ""
+            // A tab left open while locked connects on return just as opening it does.
+            if presenceOpen { connectForPresence() } else { postReady("unlock") }
+            return
+        }
         clearApprovals()
         for (client, binding) in Array(bindings) { dropBinding(client, keepSelection: binding.pair.persistent) }
         status = "화면이 잠겨 대본 받기를 멈췄습니다."
@@ -683,11 +921,15 @@ import Security
 
     @discardableResult
     func disconnect(_ client: UUID) -> Bool {
-        guard connections.contains(where: { $0.id == client }) else { return false }
-        if let record = trust.clients.first(where: { $0.id == client }) {
-            clearApprovals(for: record)
+        // What the user clicked on, before re-reading the file can remove it.
+        guard let row = connections.first(where: { $0.id == client }) else { return false }
+        let remembered = row.persistent || trust.clients.contains { $0.id == client }
+        guard ownsPolicy() else { return false }
+        if let record = trust.clients.first(where: { $0.id == client }) { clearApprovals(for: record) }
+        if remembered {
+            // Kept even while the file cannot be read, and saved once it can.
             if !trust.setReceiptEnabled(false, for: client) {
-                status = "이 에이전트의 받기 설정을 저장하지 못했습니다."
+                status = "이 에이전트의 받기 설정을 저장하지 못했습니다. 파일을 다시 쓸 수 있게 되면 저장합니다."
             }
             trusted = trust.clients
         }
@@ -703,11 +945,14 @@ import Security
 
     @discardableResult
     func resume(_ client: UUID) -> Bool {
+        guard ownsPolicy() else { return false }
         guard !locked, autoReceive, let row = connections.first(where: { $0.id == client }),
               row.state != .needsApproval else { return false }
         if row.persistent {
             guard trust.setReceiptEnabled(true, for: client) else {
                 status = "이 에이전트의 받기 설정을 저장하지 못했습니다."
+                // The store may have read a changed file; apply it to live leases.
+                adoptStoreAfterTakeover()
                 return false
             }
             trusted = trust.clients
@@ -715,7 +960,10 @@ import Security
         defer { refreshConnections() }
         // Resuming this client by hand starts its allowance over.
         rates[client] = nil
-        guard let binding = bindings[client] else { return row.persistent }
+        guard let binding = bindings[client] else {
+            if row.persistent { postReady("resume") }
+            return row.persistent
+        }
         binding.receiptEnabled = true
         return activateReceive(binding)
     }
@@ -742,17 +990,22 @@ import Security
 
     @discardableResult
     func forget(_ client: UUID) -> Bool {
+        // What the user clicked on, before re-reading the file can remove it.
         guard connections.contains(where: { $0.id == client }) else { return false }
-        if let record = trust.clients.first(where: { $0.id == client }) {
+        let clicked = trust.clients.first { $0.id == client }
+        let clickedPeer = bindings[client]?.pair.peer
+        guard ownsPolicy() else { return false }
+        if let record = clicked {
             clearApprovals(for: record)
-            let saved = trust.forget(client)
+            // The key is revoked here at once, even while the file cannot be read.
+            let saved = trust.forget(keyID: record.keyID)
             if !saved {
-                status = "잊은 내용을 저장하지 못했습니다. 앱을 다시 열면 이 에이전트가 다시 보일 수 있습니다."
+                status = "잊은 내용을 아직 저장하지 못했습니다. 이 앱에서는 바로 철회되며, 파일을 다시 쓸 수 있게 되면 저장합니다."
             }
             Log.agent.info("[AGENT-CONN] revoke host=\(record.host, privacy: .public) client=\(client.uuidString, privacy: .public) result=\(saved ? "ok" : "unsaved", privacy: .public)")
             trusted = trust.clients
         }
-        if let peer = bindings[client]?.pair.peer {
+        if let peer = clickedPeer ?? bindings[client]?.pair.peer {
             block(peer)
             clearApprovals(for: peer)
         }
