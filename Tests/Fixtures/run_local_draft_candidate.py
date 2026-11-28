@@ -222,13 +222,14 @@ def main(preview):
                     os.chdir(previous)
             assert not json.loads(command(server,"snapshot"))["paired"]
             assert command(server, "end") == "ok"
-            # An explicit enable can wait, but expires and never transfers automatically.
+            # An approval request expires and never transfers automatically. Since #31 the
+            # ready signal makes waiting helpers ask at once, so the request is what is timed.
             server = start_server(waiting=180)
             assert command(server, "pair") == "ok" and command(server, "enable") == "ok"
-            assert json.loads(command(server, "snapshot"))["waiting"]
+            assert status(a) == "approval_required" and json.loads(command(server, "requests"))
             time.sleep(0.3)
-            assert not json.loads(command(server, "snapshot"))["waiting"]
-            assert status(a) == "approval_required"
+            assert json.loads(command(server, "requests")) == []
+            assert status(a) == "approval_required" and not json.loads(command(server, "snapshot"))["paired"]
             assert command(server, "end") == "ok"
 
             server = start_server()
@@ -368,17 +369,28 @@ def main(preview):
                 assert command(server, f"switch-tab {index}") == "ok"
                 snapshot = json.loads(command(server, "snapshot"))
                 assert snapshot["editor"] == f"직접 수정: 합성 문서 {index}" and snapshot["speech"] == "음성 수정: "
-            assert command(server, "disconnect") == "ok"
-            assert status(a) == "approval_required" and status(b) == "approval_required"
+            # Per-app off (#13): `disconnect <id>` stops the app's receipt and keeps its approval;
+            # every session of that app is told "disabled".
+            [record] = json.loads(command(server, "clients"))
+            assert command(server, "disconnect " + record["id"]) == "ok"
+            states = status(a), status(b)
+            assert states == ("disabled", "disabled"), states
+            assert call(a,"submit_tts_draft",**{**draft,"idempotency_key":"while-off"})["isError"]
             assert call(b,"submit_tts_draft",**draft)["isError"]
-            assert not json.loads(command(server,"snapshot"))["paired"]
             assert not json.loads(command(server,"snapshot"))["receiving"]
-            assert command(server, "enable") == "ok" and approved(server, b) == "receiving_only"
-            assert status(a) == "other_agent"
-            stop(b)
-            assert status(a) == "approval_required"
-            assert not json.loads(command(server,"snapshot"))["receiving"]
-            print("fixed disconnect: either helper stays unpaired until explicit approval; second helper can take over, and exit revokes its grant")
+            assert command(server, "resume " + record["id"]) == "ok"
+            states = status(a), status(b)
+            assert states == ("receiving_only", "other_agent"), states
+            assert json.loads(command(server, "requests")) == []
+            # Takeover: when the connected session ends, the app's other session connects
+            # with no new approval and receives.
+            stop(a)
+            assert status(b) == "receiving_only" and json.loads(command(server, "requests")) == []
+            takeover = call(b,"submit_tts_draft",idempotency_key="takeover",display_text="이어받은 세션 대본")
+            assert takeover["structuredContent"]["status"] == "accepted"
+            assert json.loads(command(server,"snapshot"))["receiving"]
+            a, b = b, None  # the remaining session carries on below
+            print("per-app off: both sessions refused and the approval kept; resume restores; the second session takes over when the first ends, without a new approval")
             assert command(server, "end") == "ok"
 
             # Deleting an unrelated profile cannot change an absent or different scope.

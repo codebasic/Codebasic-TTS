@@ -275,35 +275,52 @@ def main(real_idle):
             other.close(); unsigned.close()
             ok("different helper hash and ad-hoc signed helper cannot connect even with the approved slot name")
 
+            def forget_key(slot, host="A"):
+                """The helper's explicit key reset, run from the registered app it belongs to."""
+                return subprocess.run([str(hosts[host]), helper, "--client", slot, "--forget-key"],
+                                      cwd=root, env=client_env, timeout=10).returncode
+
+            def client_id():
+                [record] = json.loads(server("clients"))
+                return record["id"]
+
             a.close()
-            assert subprocess.run([helper, "--client", slot_a, "--forget-key"], cwd=root, env=client_env, timeout=10).returncode == 0
+            assert forget_key(slot_a) == 0
             a = client()
             assert a.status() == "approval_required"
-            assert server("allow-new") == "ok"; clicks += 1
-            assert a.status() == "receiving_only" and server.snapshot()["trusted"] == [slot_a]
+            assert fs.approve(server, a) == "receiving_only"; clicks += 1
+            assert server.snapshot()["trusted"] == [slot_a]
             ok("lost or replaced client key: blocked until a new approval, which supersedes the old record")
 
-            assert server("forget") == "ok"
+            # forget <id> revokes the app's key (#13): a late request and a restart with the
+            # same key are refused for good; only a key reset and a new approval connect again.
+            assert server("forget " + client_id()) == "ok"
             late = a.send("late", "잊은 뒤 늦은 요청")
             assert late["outcome"] == "rejected" and server.documents() == []
-            assert a.status() == "approval_required" and server.snapshot()["trusted"] == []
+            assert a.status() == "revoked" and server.snapshot()["trusted"] == []
             a.close()
             a = client()
-            assert a.status() == "approval_required" and not server.snapshot()["paired"]
-            assert server("allow-new") == "ok"; clicks += 1
-            assert a.status() == "receiving_only"
+            assert a.status() == "revoked" and not server.snapshot()["paired"]
+            a.close()
+            assert forget_key(slot_a) == 0
+            a = client()
+            assert a.status() == "approval_required"
+            assert fs.approve(server, a) == "receiving_only"; clicks += 1
             ok("forget: late request and restart are refused; only a new approval with a new key connects again")
 
-            assert server("disconnect") == "ok"
-            assert a.status() == "approval_required" and a.send("off", "끊은 뒤 대본")["outcome"] == "rejected"
+            # disconnect <id> is this app's receipt off (#13): it keeps the approval and stays
+            # off across client and app restarts; resume turns it back on with no new pairing.
+            assert server("disconnect " + client_id()) == "ok"
+            assert a.status() == "disabled" and a.send("off", "끊은 뒤 대본")["outcome"] == "rejected"
             a.close()
             a = client()
-            assert a.status() == "approval_required" and not server.snapshot()["auto"]
+            assert a.status() == "disabled" and not json.loads(server("clients"))[0]["receiptEnabled"]
             server.end()
             server = app()
-            assert a.status() == "approval_required"
-            assert server("enable") == "ok"
+            assert a.status() == "disabled"
+            assert server("resume " + client_id()) == "ok"
             assert a.status() == "receiving_only" and server.snapshot()["trusted"] == [slot_a]
+            assert json.loads(server("requests")) == []
             ok("disconnect: stops now and stays off across client and app restarts; turning it on needs no new pairing")
 
             assert server("select") == "ok" and a.status() == "ready"
@@ -374,8 +391,8 @@ def main(real_idle):
                     pass
             if server:
                 server.end()
-            for slot in (slot_a, slot_b):
-                subprocess.run([helper, "--client", slot, "--forget-key"], cwd=root, env=client_env, timeout=10)
+            for slot, host in ((slot_a, "A"), (slot_b, "B")):
+                subprocess.run([str(hosts[host]), helper, "--client", slot, "--forget-key"], cwd=root, env=client_env, timeout=10)
     print(f"{len(passed)} scenario groups passed")
 
 
