@@ -226,13 +226,23 @@ def main(preview):
             # ready signal makes waiting helpers ask at once, so the request is what is timed.
             server = start_server(waiting=180)
             assert command(server, "pair") == "ok" and command(server, "enable") == "ok"
-            assert status(a) == "approval_required" and json.loads(command(server, "requests"))
-            # Each helper of the app may ask once more on a later ready signal; every
-            # request still expires on its own and none is approved.
-            deadline = time.monotonic() + 2
-            while (leftover := json.loads(command(server, "requests"))) and time.monotonic() < deadline:
+            assert status(a) == "approval_required" and status(b) == "approval_required"
+            assert json.loads(command(server, "requests"))
+            # Each helper makes at most one signal-driven attempt per second (+0.25 s
+            # jitter) and may follow up once, so a late request can appear about 1.3 s
+            # after enable. The list has to stay empty for longer than that: every
+            # request, late ones included, expires on its own and none is approved.
+            deadline, quiet_since = time.monotonic() + 5, None
+            while time.monotonic() < deadline:
+                leftover = json.loads(command(server, "requests"))
+                if leftover:
+                    quiet_since = None
+                elif quiet_since is None:
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since > 1.5:
+                    break
                 time.sleep(0.05)
-            assert leftover == [], leftover
+            assert leftover == [] and quiet_since is not None and time.monotonic() - quiet_since > 1.5, leftover
             assert status(a) == "approval_required" and not json.loads(command(server, "snapshot"))["paired"]
             assert command(server, "end") == "ok"
 
