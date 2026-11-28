@@ -227,8 +227,12 @@ def main(preview):
             server = start_server(waiting=180)
             assert command(server, "pair") == "ok" and command(server, "enable") == "ok"
             assert status(a) == "approval_required" and json.loads(command(server, "requests"))
-            time.sleep(0.3)
-            assert json.loads(command(server, "requests")) == []
+            # Each helper of the app may ask once more on a later ready signal; every
+            # request still expires on its own and none is approved.
+            deadline = time.monotonic() + 2
+            while (leftover := json.loads(command(server, "requests"))) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert leftover == [], leftover
             assert status(a) == "approval_required" and not json.loads(command(server, "snapshot"))["paired"]
             assert command(server, "end") == "ok"
 
