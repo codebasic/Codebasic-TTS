@@ -90,10 +90,17 @@ final class AppState: ObservableObject {
     // External workspace is never connected to the legacy generator buffers.
     /// Received and written drafts are kept in a private database, so the list
     /// is not limited by memory and survives a restart. Without a usable file the
-    /// list still works for this run.
-    let explanationDrafts = ExplanationDraftWorkspace(
-        store: SQLiteDraftStore(url: TTSRuntime.applicationSupport().appendingPathComponent("drafts.sqlite"))
-            ?? MemoryDraftStore())
+    /// list still works for this run, but agent drafts are refused (`busy`)
+    /// rather than accepted and lost at quit, and the tab says so.
+    let explanationDrafts = AppState.makeDraftWorkspace()
+
+    private static func makeDraftWorkspace() -> ExplanationDraftWorkspace {
+        if let store = SQLiteDraftStore(url: TTSRuntime.applicationSupport().appendingPathComponent("drafts.sqlite")) {
+            return ExplanationDraftWorkspace(store: store)
+        }
+        Log.app.error("[DRAFTS] store unavailable; agent drafts refused for this run")
+        return ExplanationDraftWorkspace(store: MemoryDraftStore(), acceptsExternal: false)
+    }
     let agentCatalog = AgentCatalog(url: URL(fileURLWithPath: Secrets.appSupportDir)
         .appendingPathComponent("agent-instructions-v1.json"))
     let agentAccess = AgentSessionController()

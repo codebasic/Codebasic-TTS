@@ -73,8 +73,14 @@ final class ExplanationDraftWorkspace: ObservableObject {
     private let store: DraftStoring
     private var saveTask: Task<Void, Never>?
 
-    init(store: DraftStoring = MemoryDraftStore()) {
+    /// False when the private database could not be opened and the list lives
+    /// only in memory: agent drafts are then refused with `busy` instead of being
+    /// accepted and lost at quit.
+    let acceptsExternal: Bool
+
+    init(store: DraftStoring = MemoryDraftStore(), acceptsExternal: Bool = true) {
         self.store = store
+        self.acceptsExternal = acceptsExternal
         index = store.summaries()
         if let id = store.activeID, let document = store.load(id) { activate(id, document) }
     }
@@ -154,6 +160,7 @@ final class ExplanationDraftWorkspace: ObservableObject {
     /// trims another document. The new draft is written to the store first; if
     /// that fails nothing else changes and the sender is told it was not taken.
     func receiveDocument(_ draft: ExplanationDraft) -> Receipt {
+        guard acceptsExternal else { return .busy }
         if let known = documentTabs.first(where: { $0.id == draft.id }) {
             // Also true after a restart: the stored original answers for its key.
             return known.fingerprint == draft.fingerprintHex ? .duplicate : .conflict

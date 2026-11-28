@@ -121,6 +121,13 @@ enum CodeExplanation { static let noChange = "변경 없음" }
         draft.editSpeech("&lt;break&gt;"); draft.confirmSpeech()
         precondition(draft.playback() == nil)
 
+        // Without a usable database, agent drafts are refused instead of being
+        // accepted into a list that is lost at quit; writing by hand still works.
+        let memoryOnly = ExplanationDraftWorkspace(store: MemoryDraftStore(), acceptsExternal: false)
+        precondition(memoryOnly.receiveDocument(first) == .busy && memoryOnly.documentTabs.isEmpty)
+        memoryOnly.editDisplay("직접 쓴 글")
+        precondition(memoryOnly.display == "직접 쓴 글")
+
         let documents = ExplanationDraftWorkspace()
         documents.editDisplay("미저장 수동 대본")
         let manualID = documents.editorDocumentID
