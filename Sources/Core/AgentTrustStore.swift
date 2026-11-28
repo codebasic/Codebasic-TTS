@@ -78,10 +78,10 @@ final class AgentTrustStore {
     }
 
     static let maxClients = AgentPairing.slotCount
-    /// Revocations kept; the oldest fall out past this. A merge of two histories
-    /// may hold up to twice as many until the next revocation trims it. At about
-    /// 70 bytes per entry both stay well under the 256 KiB read limit.
-    static let maxRevoked = 1024
+    /// Revocations are never dropped: any cut-off would let a restored older
+    /// copy bring a dropped key back. At about 70 bytes each, thousands fit
+    /// under this read limit; a file that would exceed it is not written, and
+    /// the denial stays pending (in effect here) and is retried.
     static let maxFileBytes = 256 * 1024
     // Approval does not expire. An approved app stays approved until the user
     // revokes it, its key changes, or it is launched by a different app.
@@ -175,22 +175,8 @@ final class AgentTrustStore {
         for keyID in known where !Self.holds(loaded, .revoke(keyID)) && !pending.contains(.revoke(keyID)) {
             pending.append(.revoke(keyID))
         }
-        // Revocations the file lacks go before the file's own, which are treated
-        // as the newest: a later trim (oldest first) drops these before anything
-        // the file recorded. Only a merge of more than twice the cap is trimmed
-        // here, and a revocation trimmed away is no longer pending.
         var merged = loaded
-        let missing = pending.compactMap { denial -> String? in
-            guard case .revoke(let keyID) = denial, !loaded.revoked.contains(keyID) else { return nil }
-            return keyID
-        }
-        merged.revoked = missing + loaded.revoked
-        if merged.revoked.count > 2 * Self.maxRevoked {
-            merged.revoked.removeFirst(merged.revoked.count - 2 * Self.maxRevoked)
-            let kept = Set(merged.revoked)
-            pending.removeAll { if case .revoke(let keyID) = $0 { return !kept.contains(keyID) }; return false }
-        }
-        for denial in pending { Self.apply(denial, to: &merged, trim: false) }
+        for denial in pending { Self.apply(denial, to: &merged) }
         guard merged != loaded else {
             // The file already says what the user asked for (or nothing is
             // pending), except one app's off for a row it does not have: that
@@ -353,7 +339,7 @@ final class AgentTrustStore {
         return deny(next, .revoke(keyID))
     }
 
-    private static func apply(_ denial: Denial, to file: inout File, trim: Bool = true) {
+    private static func apply(_ denial: Denial, to file: inout File) {
         switch denial {
         case .receiptOff:
             file.autoReceive = false
@@ -362,9 +348,7 @@ final class AgentTrustStore {
             if let index = file.clients.firstIndex(where: { $0.id == id }) { file.clients[index].receivesDrafts = false }
         case .revoke(let keyID):
             file.clients.removeAll { $0.keyID == keyID }
-            if !file.revoked.contains(keyID) {
-                if trim { revoke(keyID, in: &file) } else { file.revoked.append(keyID) }
-            }
+            if !file.revoked.contains(keyID) { file.revoked.append(keyID) }
         }
     }
 
@@ -382,8 +366,7 @@ final class AgentTrustStore {
     }
 
     private static func revoke(_ keyID: String, in file: inout File) {
-        file.revoked.append(keyID)
-        if file.revoked.count > maxRevoked { file.revoked.removeFirst(file.revoked.count - maxRevoked) }
+        if !file.revoked.contains(keyID) { file.revoked.append(keyID) }
     }
 
     /// A denial is in effect here at once and stays pending until a re-read of
