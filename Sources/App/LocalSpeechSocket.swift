@@ -92,7 +92,7 @@ final class LocalSpeechSocket {
             let semaphore = DispatchSemaphore(value: 0)
             let deadline = DispatchTime.now() + .milliseconds(1000)
             let lock = NSLock()
-            var result = "busy"
+            var result = "unconfirmed"   // the main-queue block did not run in time
             DispatchQueue.main.async { [handler] in
                 guard DispatchTime.now() < deadline else { semaphore.signal(); return }
                 let value = MainActor.assumeIsolated { handler(text, key) }

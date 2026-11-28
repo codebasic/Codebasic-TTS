@@ -142,9 +142,12 @@ def main(preview):
         # Expected hash is absolute; socket address remains relative to this isolated fixture.
         # No PIN environment, PID arguments, or manually prepared sockets are given to clients.
         process = []
+        hosted = set()
         def start(name, *args, host=None):
             proc = launch(name, *args, host=host)
             process.append(proc)
+            if host:
+                hosted.add(proc.pid)
             return proc
 
         def start_server(name="server", helper="helper", waiting=90000, directory=ipc):
@@ -161,10 +164,13 @@ def main(preview):
             state = status(client)
             if state != "approval_required":
                 return state
-            pending = json.loads(command(server, "requests"))
-            # A directly started helper is matched by PID; a launched one is the only request.
-            pending = [r for r in pending if r["pid"] == client.pid] or pending
-            assert len(pending) == 1, pending
+            # A request carries the helper's PID. A helper started through a registered host
+            # is that host's child; two sessions of one app may both be asking, so only
+            # this client's own request is approved.
+            helper = fs.helper_pid(client.pid) if client.pid in hosted else client.pid
+            everything = json.loads(command(server, "requests"))
+            pending = [r for r in everything if r["pid"] == helper]
+            assert len(pending) == 1, (helper, everything)
             assert command(server, "approve " + pending[0]["id"]) == "ok"
             return status(client)
 

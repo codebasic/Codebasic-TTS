@@ -229,6 +229,11 @@ struct ExplainWorkspace: View {
                 Text("‘\(client.label)’에 공유 중: \(title(shared.selector))")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if !drafts.acceptsExternal {
+                Label("대본 저장소를 열 수 없어 에이전트 대본을 받지 않습니다. 이번 실행에서 쓴 글은 종료하면 사라집니다.",
+                      systemImage: "externaldrive.badge.exclamationmark")
+                    .font(.caption).foregroundStyle(.orange)
+            }
             if let notice = access.receiptNotice {
                 Label(notice, systemImage: "tray.and.arrow.down").font(.caption).foregroundStyle(.orange)
             }

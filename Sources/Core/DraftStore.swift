@@ -115,7 +115,9 @@ final class SQLiteDraftStore: DraftStoring {
                   fingerprint TEXT, body BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
                 """) else {
+            // deinit still runs for a failed init; close the handle only once.
             sqlite3_close(db)
+            db = nil
             return nil
         }
     }
