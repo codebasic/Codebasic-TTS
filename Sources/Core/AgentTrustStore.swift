@@ -61,6 +61,22 @@ final class AgentTrustStore {
 
     enum Failure: Error { case invalid, full, revoked, hostChanged, unwritable }
 
+    /// A user's denial that is in effect here but not yet on disk. It is applied
+    /// again to whatever the file holds once it can be written.
+    private enum Denial: Equatable {
+        case receiptOff
+        case appReceiptOff(UUID)
+        case revoke(String)
+    }
+
+    private enum Disk {
+        case missing
+        /// The stamp is that of the bytes that failed to parse; nil when the file
+        /// could not be opened or read, so the next check tries again.
+        case unreadable([Int64]?)
+        case loaded(File, [Int64])
+    }
+
     static let maxClients = AgentPairing.slotCount
     static let maxRevoked = 64
     // Approval does not expire. An approved app stays approved until the user
@@ -70,128 +86,111 @@ final class AgentTrustStore {
     private let now: () -> Date
     private let write: (Data, URL) throws -> Void
     private(set) var file = File()
-    private var hasUnsavedDenial = false
+    private var pending: [Denial] = []
     /// The file existed and was ours when the app started.
     private let loadedExisting: Bool
+    /// What this instance last read or wrote, from the same open file.
     private var diskStamp: [Int64]?
-    /// The file exists but could not be read. Nothing is written over it by
-    /// itself; only a user's change replaces it.
-    private var failedClosed = false
+    /// The file must be read again at the next check (a write-back failed, a
+    /// re-read after a write did not match, or the file could not be read).
+    private var needsAdopt = false
     /// No trust is held because the file vanished or could not be read.
     private var closedByDisk = false
-    /// What this instance held when an unsaved denial met an unreadable file;
-    /// the denial is applied against it once the file can be read again.
-    private var denialBase: File?
-    var readFailed: Bool { failedClosed }
+    /// The file exists but could not be read. Nothing is written over it except
+    /// by the user turning receipt on, which starts a new list.
+    private(set) var readFailed = false
 
-    private enum Disk {
-        case missing
-        /// The stamp is that of the file that failed, when it could be opened.
-        case unreadable([Int64]?)
-        case loaded(File, [Int64])
-    }
-
-    init(url: URL, now: @escaping () -> Date = Date.init,
+    /// `legacyURL` is the file used by builds before this one. It is imported
+    /// once when this file does not exist yet, then renamed so that it is never
+    /// imported again; those builds keep writing only their own file.
+    init(url: URL, legacyURL: URL? = nil, now: @escaping () -> Date = Date.init,
          write: @escaping (Data, URL) throws -> Void = AgentTrustStore.writePrivately) {
         self.url = url
         self.now = now
         self.write = write
+        var imported: File?
         switch Self.readDisk(url) {
         case .loaded(let loaded, let stamp):
             file = loaded
             loadedExisting = true
             diskStamp = stamp
         case .missing:
-            // A first launch may connect by itself.
-            file = File()
-            file.receiptChoice = .auto
-            loadedExisting = false
+            if let legacyURL, case .loaded(let legacy, _) = Self.readDisk(legacyURL) {
+                file = legacy
+                loadedExisting = true
+                imported = legacy
+            } else {
+                // A first launch may connect by itself.
+                file = File()
+                file.receiptChoice = .auto
+                loadedExisting = false
+            }
         case .unreadable(let stamp):
             // A file that exists but is not ours is no trust and no choice, so
-            // receipt stays off until the user asks, and only the user's change
-            // replaces it.
+            // receipt stays off until the user turns it on.
             file = File()
             loadedExisting = false
-            failedClosed = true
+            readFailed = true
+            closedByDisk = true
             diskStamp = stamp
+            needsAdopt = stamp == nil
+        }
+        if let imported, let legacyURL {
+            if commit(imported, byUser: false) {
+                _ = Darwin.rename(legacyURL.path, legacyURL.path + ".migrated")
+            } else {
+                // Nothing on disk to stand behind the import: no trust this run.
+                close(failed: false)
+            }
         }
     }
 
-    /// Only the instance that holds the pairing socket writes this file. It
-    /// adopts the file again when it takes the socket over, and whenever the file
-    /// changed since its own last read or write (an older app version running
-    /// beside it does not check ownership). Missing or unreadable after this
-    /// instance knew approvals: nothing is trusted and receipt is off. Keys this
-    /// instance revoked stay revoked, and an unsaved denial is kept on top.
+    /// Only the instance that holds the pairing socket writes this file. It reads
+    /// the file again when it takes the socket over and whenever the file changed
+    /// since its own last read or write. Missing or unreadable after this instance
+    /// knew approvals: nothing is trusted and receipt is off. The user's denials
+    /// not yet saved are applied again on top of what is read.
     func adoptDisk() {
         let disk = Self.readDisk(url)
         guard case .loaded(let loaded, let stamp) = disk else {
-            let knew = loadedExisting || diskStamp != nil || closedByDisk || !file.clients.isEmpty
             if case .unreadable(let stamp) = disk {
                 diskStamp = stamp
-                return closeByDisk(failed: true)
+                needsAdopt = stamp == nil
+                close(failed: true)
+                return
             }
+            let knew = loadedExisting || diskStamp != nil || closedByDisk || !file.clients.isEmpty || !pending.isEmpty
             diskStamp = nil
+            needsAdopt = false
             // A first launch that never had a file keeps its in-memory choice.
-            if knew { closeByDisk(failed: false) }
+            if knew { close(failed: false) }
             return
         }
-        let wasClosed = closedByDisk
-        failedClosed = false
+        readFailed = false
         closedByDisk = false
-        let hadDenial = hasUnsavedDenial
-        let mine = denialBase ?? file
-        denialBase = nil
-        // A key this instance revoked stays revoked, even if an older writer saved
-        // a list that predates the revocation. When the list is full, the disk's
-        // oldest entries make room; this instance's revocations are all kept.
-        var merged = loaded
-        let localOnly = file.revoked.filter { !loaded.revoked.contains($0) }
-        let room = max(0, Self.maxRevoked - localOnly.count)
-        merged.revoked = Array(loaded.revoked.suffix(room)) + localOnly.suffix(Self.maxRevoked)
-        merged.clients.removeAll { merged.revoked.contains($0.keyID) || file.revoked.contains($0.keyID) }
-        var keepOff = false
-        if hadDenial {
-            // This instance's unsaved denial stays on top of what is on disk.
-            merged.clients = merged.clients.compactMap { disk in
-                guard let held = mine.clients.first(where: { $0.id == disk.id }) else { return nil }
-                var client = disk
-                client.receivesDrafts = disk.receiptEnabled && held.receiptEnabled
-                return client
-            }
-            merged.autoReceive = loaded.autoReceive && mine.autoReceive
-            if !mine.autoReceive { merged.receiptChoice = .off }
-        } else if !wasClosed, loaded.receiptChoice == nil, file.receiptChoice == .off, loaded.autoReceive {
-            // An older version cannot record a choice and saves its whole list, so
-            // its "on" may be a stale copy. The user's off here stays.
-            merged.autoReceive = false
-            merged.receiptChoice = .off
-            keepOff = true
-        }
-        file = merged
         diskStamp = stamp
-        // Write tombstones and denials back so the other writer's list does not
-        // stand. If that fails they stay pending, and the next check tries again.
-        if !localOnly.isEmpty || hadDenial || keepOff, !commit(merged, byUser: false) {
-            hasUnsavedDenial = true
-            diskStamp = nil
+        needsAdopt = false
+        guard !pending.isEmpty else {
+            file = loaded
+            return
         }
+        var merged = loaded
+        for denial in pending { Self.apply(denial, to: &merged) }
+        file = merged
+        if !commit(merged, byUser: false) { needsAdopt = true }
     }
 
-    /// Missing or unreadable after this instance knew approvals: nothing is
-    /// trusted and receipt is off. Revocations are kept.
-    private func closeByDisk(failed: Bool) {
-        if hasUnsavedDenial, denialBase == nil { denialBase = file }
+    private func close(failed: Bool) {
         var closed = File()
         closed.receiptChoice = .off
         closed.revoked = file.revoked
         file = closed
         closedByDisk = true
-        failedClosed = failed
+        readFailed = failed
     }
 
     /// The file is not what this instance last read or wrote.
-    var changedOnDisk: Bool { Self.stamp(url) != diskStamp }
+    var changedOnDisk: Bool { needsAdopt || Self.stamp(url) != diskStamp }
 
     private static func stamp(_ url: URL) -> [Int64]? {
         var meta = stat()
@@ -207,26 +206,24 @@ final class AgentTrustStore {
 
     var clients: [AgentTrustedClient] { file.clients }
     var autoReceive: Bool { file.autoReceive }
-
-    /// An older file only says whether receipt was on. If it was off, nobody can
-    /// tell whether the user turned it off, so it stays off and the app says so once.
     var receiptChoice: AgentReceiptChoice { file.receiptChoice ?? (file.autoReceive ? .auto : .off) }
 
     /// Shown until the user turns receipt on or off in this version.
-    var legacyReceiptOff: Bool { loadedExisting && file.receiptChoice == nil && !file.autoReceive }
+    var legacyReceiptOff: Bool { loadedExisting && !closedByDisk && file.receiptChoice == nil && !file.autoReceive }
 
     /// `byUser: false` is the Agent tab turning receipt on by itself; it keeps the
-    /// user's choice. A user's on/off also records the choice.
+    /// user's choice. A user's on/off also records the choice. The user turning
+    /// receipt on over an unreadable file starts a new list.
     @discardableResult
     func setAutoReceive(_ value: Bool, byUser: Bool = true) -> Bool {
         // The tab never overrides the user's off.
         if !byUser, value, receiptChoice == .off { return false }
         let choice: AgentReceiptChoice = byUser ? (value ? .auto : .off) : receiptChoice
-        guard file.autoReceive != value || file.receiptChoice != choice || hasUnsavedDenial || failedClosed else { return true }
+        guard file.autoReceive != value || file.receiptChoice != choice || !pending.isEmpty || readFailed else { return true }
         var next = file
         next.autoReceive = value
         next.receiptChoice = choice
-        return value ? commit(next, byUser: byUser) : commitDenial(next, byUser: byUser)
+        return value ? commit(next, byUser: byUser) : commitDenial(next, .receiptOff)
     }
 
     func lookup(keyID: String, host: String) -> Lookup {
@@ -258,17 +255,22 @@ final class AgentTrustStore {
                                         host: host, created: time, lastSeen: time, receivesDrafts: true)
             next.clients.append(client)
         }
-        guard commit(next, byUser: true) else { throw Failure.unwritable }
+        guard commit(next, byUser: false) else { throw Failure.unwritable }
         return client
     }
 
+    /// Turning one app's receipt off is kept even when its row is not loaded
+    /// right now (the file could not be read); it applies once the file is back.
     @discardableResult
     func setReceiptEnabled(_ enabled: Bool, for id: UUID) -> Bool {
-        guard let index = file.clients.firstIndex(where: { $0.id == id }) else { return false }
-        guard file.clients[index].receiptEnabled != enabled || hasUnsavedDenial else { return true }
+        guard let index = file.clients.firstIndex(where: { $0.id == id }) else {
+            guard !enabled, closedByDisk else { return false }
+            return commitDenial(file, .appReceiptOff(id))
+        }
+        guard file.clients[index].receiptEnabled != enabled || !pending.isEmpty else { return true }
         var next = file
         next.clients[index].receivesDrafts = enabled
-        return enabled ? commit(next, byUser: true) : commitDenial(next, byUser: true)
+        return enabled ? commit(next, byUser: false) : commitDenial(next, .appReceiptOff(id))
     }
 
     /// A reconnect that cannot be recorded is still valid for this run.
@@ -285,10 +287,28 @@ final class AgentTrustStore {
     @discardableResult
     func forget(_ id: UUID) -> Bool {
         guard let client = file.clients.first(where: { $0.id == id }) else { return false }
+        return forget(keyID: client.keyID)
+    }
+
+    /// Also used when the row is not loaded right now; the key stays revoked.
+    @discardableResult
+    func forget(keyID: String) -> Bool {
         var next = file
-        next.clients.removeAll { $0.id == id }
-        Self.revoke(client.keyID, in: &next)
-        return commitDenial(next, byUser: true)
+        Self.apply(.revoke(keyID), to: &next)
+        return commitDenial(next, .revoke(keyID))
+    }
+
+    private static func apply(_ denial: Denial, to file: inout File) {
+        switch denial {
+        case .receiptOff:
+            file.autoReceive = false
+            file.receiptChoice = .off
+        case .appReceiptOff(let id):
+            if let index = file.clients.firstIndex(where: { $0.id == id }) { file.clients[index].receivesDrafts = false }
+        case .revoke(let keyID):
+            file.clients.removeAll { $0.keyID == keyID }
+            if !file.revoked.contains(keyID) { revoke(keyID, in: &file) }
+        }
     }
 
     private static func revoke(_ keyID: String, in file: inout File) {
@@ -296,29 +316,35 @@ final class AgentTrustStore {
         if file.revoked.count > maxRevoked { file.revoked.removeFirst(file.revoked.count - maxRevoked) }
     }
 
-    private func commitDenial(_ next: File, byUser: Bool) -> Bool {
-        guard !commit(next, byUser: byUser) else { return true }
+    /// The denial is in effect here at once; if it cannot be saved it stays
+    /// pending and is applied again to the file when it can be.
+    private func commitDenial(_ next: File, _ denial: Denial) -> Bool {
+        guard !commit(next, byUser: false) else { return true }
         file = next
-        hasUnsavedDenial = true
+        if !pending.contains(denial) { pending.append(denial) }
         return false
     }
 
-    /// A user's change may replace a file that could not be read; nothing else does.
+    /// Nothing is written over a file that could not be read, except a user's
+    /// turning receipt on, which replaces it with a new list.
     private func commit(_ next: File, byUser: Bool) -> Bool {
-        guard !failedClosed || byUser else { return false }
+        guard !readFailed || byUser else { return false }
         guard let bytes = try? JSONEncoder().encode(next), (try? write(bytes, url)) != nil else { return false }
         file = next
-        hasUnsavedDenial = false
-        failedClosed = false
+        pending = []
+        readFailed = false
         closedByDisk = false
-        denialBase = nil
-        // Remember the file only if it is what was just written; if another
-        // writer got in between, the next check adopts its version.
-        if case .loaded(let disk, let stamp) = Self.readDisk(url), disk == next { diskStamp = stamp } else { diskStamp = nil }
+        // Remember the file only if it is what was just written; otherwise (another
+        // writer got in between, or it is gone) the next check reads it again.
+        if case .loaded(let disk, let stamp) = Self.readDisk(url), disk == next {
+            diskStamp = stamp
+            needsAdopt = false
+        } else {
+            needsAdopt = true
+        }
         return true
     }
 
-    /// The stamp comes from the same open file that was read.
     private static func readDisk(_ url: URL) -> Disk {
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return errno == ENOENT ? .missing : .unreadable(nil) }
@@ -326,17 +352,21 @@ final class AgentTrustStore {
         defer { try? reader.close() }
         var meta = stat()
         guard fstat(fd, &meta) == 0 else { return .unreadable(nil) }
+        let fileStamp = stamp(meta)
         guard (meta.st_mode & S_IFMT) == S_IFREG, meta.st_uid == getuid(),
-              meta.st_nlink == 1, meta.st_mode & 0o777 == 0o600, meta.st_size > 0, meta.st_size <= 256 * 1024,
-              let bytes = try? reader.read(upToCount: 256 * 1024 + 1), bytes.count <= 256 * 1024,
+              meta.st_nlink == 1, meta.st_mode & 0o777 == 0o600, meta.st_size > 0, meta.st_size <= 256 * 1024
+        else { return .unreadable(fileStamp) }
+        // A read error may be passing; only bytes that do not parse keep the stamp.
+        guard let bytes = try? reader.read(upToCount: 256 * 1024 + 1) else { return .unreadable(nil) }
+        guard bytes.count <= 256 * 1024,
               let loaded = try? JSONDecoder().decode(File.self, from: bytes), loaded.version == 1,
               loaded.clients.count <= maxClients,
               loaded.clients.allSatisfy({ AgentPairingProof.keyID($0.publicKey) == $0.keyID }),
               Set(loaded.clients.map(\.keyID)).count == loaded.clients.count,
-              Set(loaded.clients.map(\.id)).count == loaded.clients.count else { return .unreadable(stamp(meta)) }
+              Set(loaded.clients.map(\.id)).count == loaded.clients.count else { return .unreadable(fileStamp) }
         let registeredHosts = loaded.clients.map(\.host).filter { $0.hasPrefix(AgentPairing.registeredHostPrefix) }
-        guard Set(registeredHosts).count == registeredHosts.count else { return .unreadable(stamp(meta)) }
-        return .loaded(loaded, stamp(meta))
+        guard Set(registeredHosts).count == registeredHosts.count else { return .unreadable(fileStamp) }
+        return .loaded(loaded, fileStamp)
     }
 
     static func writePrivately(_ bytes: Data, _ destination: URL) throws {

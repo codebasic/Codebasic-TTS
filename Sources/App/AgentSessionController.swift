@@ -199,7 +199,8 @@ import Security
          selectionWaiting: Duration = .seconds(90),
          noSessionDelay: Duration = .seconds(5),
          trust: AgentTrustStore = AgentTrustStore(
-            url: TTSRuntime.applicationSupport().appendingPathComponent("agent-clients.json"))) {
+            url: TTSRuntime.applicationSupport().appendingPathComponent("agent-approvals.json"),
+            legacyURL: TTSRuntime.applicationSupport().appendingPathComponent("agent-clients.json"))) {
         self.directory = directory
         self.bundledHelper = bundledHelper
         self.selectionWaiting = selectionWaiting
@@ -748,6 +749,7 @@ import Security
     private func connectForPresence() {
         let before = readySequence
         if pairingSocket == nil { _ = startPairing() }
+        adoptIfChanged()
         if !autoReceive {
             if locked {
                 Log.agent.info("[AGENT-CONN] receipt choice=\(self.receiptChoice.rawValue, privacy: .public) skip reason=locked")
@@ -885,12 +887,15 @@ import Security
 
     @discardableResult
     func disconnect(_ client: UUID) -> Bool {
+        // What the user clicked on, before re-reading the file can remove it.
+        guard let row = connections.first(where: { $0.id == client }) else { return false }
+        let remembered = row.persistent || trust.clients.contains { $0.id == client }
         guard ownsPolicy() else { return false }
-        guard connections.contains(where: { $0.id == client }) else { return false }
-        if let record = trust.clients.first(where: { $0.id == client }) {
-            clearApprovals(for: record)
+        if let record = trust.clients.first(where: { $0.id == client }) { clearApprovals(for: record) }
+        if remembered {
+            // Kept even while the file cannot be read, and saved once it can.
             if !trust.setReceiptEnabled(false, for: client) {
-                status = "이 에이전트의 받기 설정을 저장하지 못했습니다."
+                status = "이 에이전트의 받기 설정을 저장하지 못했습니다. 파일을 다시 쓸 수 있게 되면 저장합니다."
             }
             trusted = trust.clients
         }
@@ -949,18 +954,22 @@ import Security
 
     @discardableResult
     func forget(_ client: UUID) -> Bool {
-        guard ownsPolicy() else { return false }
+        // What the user clicked on, before re-reading the file can remove it.
         guard connections.contains(where: { $0.id == client }) else { return false }
-        if let record = trust.clients.first(where: { $0.id == client }) {
+        let clicked = trust.clients.first { $0.id == client }
+        let clickedPeer = bindings[client]?.pair.peer
+        guard ownsPolicy() else { return false }
+        if let record = clicked {
             clearApprovals(for: record)
-            let saved = trust.forget(client)
+            // The key is revoked here at once, even while the file cannot be read.
+            let saved = trust.forget(keyID: record.keyID)
             if !saved {
-                status = "잊은 내용을 저장하지 못했습니다. 앱을 다시 열면 이 에이전트가 다시 보일 수 있습니다."
+                status = "잊은 내용을 아직 저장하지 못했습니다. 이 앱에서는 바로 철회되며, 파일을 다시 쓸 수 있게 되면 저장합니다."
             }
             Log.agent.info("[AGENT-CONN] revoke host=\(record.host, privacy: .public) client=\(client.uuidString, privacy: .public) result=\(saved ? "ok" : "unsaved", privacy: .public)")
             trusted = trust.clients
         }
-        if let peer = bindings[client]?.pair.peer {
+        if let peer = clickedPeer ?? bindings[client]?.pair.peer {
             block(peer)
             clearApprovals(for: peer)
         }
