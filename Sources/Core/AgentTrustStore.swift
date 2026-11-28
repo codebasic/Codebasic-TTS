@@ -177,6 +177,15 @@ final class AgentTrustStore {
         }
         var merged = loaded
         for denial in pending { Self.apply(denial, to: &merged) }
+        if Self.encodedSize(merged) > Self.maxFileBytes {
+            // Two histories each under the limit may not fit together. Keep every
+            // revocation that removes a row of the file read (those apps would
+            // otherwise connect), then the file's own, then the newest others.
+            // What does not fit is no longer pending, so the merge is written.
+            merged.revoked = Self.fitting(merged, mustKeep: Set(loaded.clients.map(\.keyID)), fileOwn: loaded.revoked)
+            let kept = Set(merged.revoked)
+            pending.removeAll { if case .revoke(let keyID) = $0 { return !kept.contains(keyID) }; return false }
+        }
         guard merged != loaded else {
             // The file already says what the user asked for (or nothing is
             // pending), except one app's off for a row it does not have: that
@@ -193,6 +202,37 @@ final class AgentTrustStore {
             return
         }
         _ = commit(merged, byUser: false)
+    }
+
+    private static func encodedSize(_ file: File) -> Int {
+        (try? JSONEncoder().encode(file))?.count ?? Int.max
+    }
+
+    /// The revocations of `file` that fit under the read limit, in their order.
+    private static func fitting(_ file: File, mustKeep: Set<String>, fileOwn: [String]) -> [String] {
+        let own = Set(fileOwn)
+        let required = file.revoked.filter { mustKeep.contains($0) }
+        let fromFile = file.revoked.filter { own.contains($0) && !mustKeep.contains($0) }
+        let others = file.revoked.filter { !own.contains($0) && !mustKeep.contains($0) }.reversed()
+        var empty = file
+        empty.revoked = []
+        var size = encodedSize(empty)
+        var kept = Set<String>()
+        for keyID in required + fromFile + others {
+            // Each entry adds its quoted bytes and a comma.
+            let cost = keyID.utf8.count + 3
+            guard mustKeep.contains(keyID) || size + cost <= maxFileBytes - 64 else { continue }
+            size += cost
+            kept.insert(keyID)
+        }
+        var result = file.revoked.filter { kept.contains($0) }
+        var check = file
+        check.revoked = result
+        while encodedSize(check) > maxFileBytes, let drop = result.lastIndex(where: { !mustKeep.contains($0) }) {
+            result.remove(at: drop)
+            check.revoked = result
+        }
+        return result
     }
 
     private func close(failed: Bool) {

@@ -418,6 +418,28 @@ import Foundation
         let limitAfter = try Data(contentsOf: limitURL)
         precondition(limitAfter.count <= AgentTrustStore.maxFileBytes && AgentTrustStore(url: limitURL).lookup(keyID: String(format: "x%063d", overflow), host: hostA) == .revoked)
 
+        // Two histories that each fit but not together: this instance knows 2,000
+        // revocations ending with K, and a restored backup holds 2,000 others plus
+        // K's row with receipt on. K stays revoked across a restart.
+        let mergeURL = directory.appendingPathComponent("merge-limit.json")
+        let merging = AgentTrustStore(url: mergeURL)
+        let mergeApp = try merging.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "K", host: hostA)
+        precondition(merging.setAutoReceive(true))
+        var mine = try JSONDecoder().decode(AgentTrustStore.File.self, from: Data(contentsOf: mergeURL))
+        var theirs = mine
+        mine.revoked = (0..<1999).map { String(format: "a%063d", $0) }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(mine), mergeURL)
+        merging.adoptDisk()
+        precondition(merging.forget(mergeApp.id) && merging.file.revoked.count == 2000)
+        theirs.revoked = (0..<2000).map { String(format: "b%063d", $0) }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(theirs), mergeURL)
+        merging.adoptDisk()
+        precondition(merging.clients.isEmpty && !merging.hasUnsavedDenials && !merging.changedOnDisk)
+        let mergedAgain = AgentTrustStore(url: mergeURL)
+        precondition(mergedAgain.clients.isEmpty && mergedAgain.lookup(keyID: mergeApp.keyID, host: hostA) == .revoked)
+        for keyID in theirs.revoked { precondition(mergedAgain.lookup(keyID: keyID, host: hostA) == .revoked) }
+        precondition(mergedAgain.file.revoked.contains(String(format: "a%063d", 1998)))
+
         // Reconnect policy shared with the helper.
         precondition(AgentReconnect.next(after: "receiving_only", attempt: 3) == .done)
         precondition(AgentReconnect.next(after: "ready", attempt: 0) == .done)
