@@ -150,7 +150,7 @@ final class AgentTrustStore {
             if knew { close(failed: false) }
             // Nothing is written in place of a missing file (it may be restored);
             // unsaved denials stay and apply to whatever appears there.
-            needsAdopt = !pending.isEmpty
+            needsAdopt = false
             return
         }
         readFailed = false
@@ -213,14 +213,17 @@ final class AgentTrustStore {
         // The tab never overrides the user's off.
         if !byUser, value, receiptChoice == .off { return false }
         let choice: AgentReceiptChoice = byUser ? (value ? .auto : .off) : receiptChoice
-        guard file.autoReceive != value || file.receiptChoice != choice || !pending.isEmpty || readFailed else { return true }
+        // Memory matches a file this instance read or wrote, with nothing pending.
+        let settled = !closedByDisk && pending.isEmpty
+        guard !settled || file.autoReceive != value || file.receiptChoice != choice else { return true }
         var next = file
         next.autoReceive = value
         next.receiptChoice = choice
-        guard value else { return commitDenial(next, .receiptOff) }
+        guard value else { return deny(next, .receiptOff) }
         guard commit(next, byUser: byUser) else { return false }
-        // A saved on supersedes an off that was never saved; a failed on does not.
-        if byUser { pending.removeAll { $0 == .receiptOff } }
+        // An on seen in the file supersedes an off that was never saved; an on
+        // that is not seen there does not.
+        if byUser, lastCommitSeen { pending.removeAll { $0 == .receiptOff } }
         return true
     }
 
@@ -238,12 +241,17 @@ final class AgentTrustStore {
         var next = file
         let time = now()
         let client: AgentTrustedClient
+        var replaced: String?
         if let existing = next.clients.first(where: { $0.keyID == keyID }), existing.host != host {
             throw Failure.hostChanged
         }
         if let index = next.clients.firstIndex(where: { $0.host == host }) {
             let prior = next.clients[index]
-            if prior.keyID != keyID { Self.revoke(prior.keyID, in: &next) }
+            if prior.keyID != keyID {
+                // The replaced key is a denial like any other: kept until the file holds it.
+                Self.revoke(prior.keyID, in: &next)
+                replaced = prior.keyID
+            }
             client = AgentTrustedClient(id: prior.id, keyID: keyID, publicKey: publicKey, label: label,
                                         host: host, created: prior.created, lastSeen: time, receivesDrafts: true)
             next.clients[index] = client
@@ -253,7 +261,15 @@ final class AgentTrustStore {
                                         host: host, created: time, lastSeen: time, receivesDrafts: true)
             next.clients.append(client)
         }
-        guard commit(next, byUser: false) else { throw Failure.unwritable }
+        if let replaced, !pending.contains(.revoke(replaced)) { pending.append(.revoke(replaced)) }
+        guard commit(next, byUser: false) else {
+            // The new key is not approved, but the replaced one stays revoked.
+            if let replaced {
+                Self.apply(.revoke(replaced), to: &file)
+                needsAdopt = true
+            }
+            throw Failure.unwritable
+        }
         return client
     }
 
@@ -262,18 +278,19 @@ final class AgentTrustStore {
     @discardableResult
     func setReceiptEnabled(_ enabled: Bool, for id: UUID) -> Bool {
         guard let index = file.clients.firstIndex(where: { $0.id == id }) else {
-            // The row is not loaded right now (the file vanished or cannot be
-            // read): nothing is written, and the off applies when the row is back.
-            guard !enabled, closedByDisk else { return false }
+            // The row is not in the file as read right now: nothing is written,
+            // and the off applies when the row is back.
+            guard !enabled else { return false }
             if !pending.contains(.appReceiptOff(id)) { pending.append(.appReceiptOff(id)) }
             return false
         }
-        guard file.clients[index].receiptEnabled != enabled || !pending.isEmpty else { return true }
+        let settled = !closedByDisk && pending.isEmpty
+        guard !settled || file.clients[index].receiptEnabled != enabled else { return true }
         var next = file
         next.clients[index].receivesDrafts = enabled
-        guard enabled else { return commitDenial(next, .appReceiptOff(id)) }
+        guard enabled else { return deny(next, .appReceiptOff(id)) }
         guard commit(next, byUser: false) else { return false }
-        pending.removeAll { $0 == .appReceiptOff(id) }
+        if lastCommitSeen { pending.removeAll { $0 == .appReceiptOff(id) } }
         return true
     }
 
@@ -299,7 +316,7 @@ final class AgentTrustStore {
     func forget(keyID: String) -> Bool {
         var next = file
         Self.apply(.revoke(keyID), to: &next)
-        return commitDenial(next, .revoke(keyID))
+        return deny(next, .revoke(keyID))
     }
 
     private static func apply(_ denial: Denial, to file: inout File) {
@@ -333,20 +350,23 @@ final class AgentTrustStore {
         if file.revoked.count > maxRevoked { file.revoked.removeFirst(file.revoked.count - maxRevoked) }
     }
 
-    /// The denial is in effect here at once; if it cannot be saved it stays
-    /// pending and is applied again to the file when it can be.
-    private func commitDenial(_ next: File, _ denial: Denial) -> Bool {
-        guard !commit(next, byUser: false, denial: denial) else { return true }
-        file = next
+    /// A denial is in effect here at once and stays pending until a re-read of
+    /// the file shows it. Nothing is written in place of a file that vanished or
+    /// could not be read; the denial applies to it when it is back.
+    private func deny(_ next: File, _ denial: Denial) -> Bool {
         if !pending.contains(denial) { pending.append(denial) }
+        file = next
+        if !closedByDisk { _ = commit(next, byUser: false) }
+        guard pending.contains(denial) else { return true }
         // Try again at the next check, even if nothing else changes the file.
-        needsAdopt = true
+        if !closedByDisk || readFailed { needsAdopt = true }
         return false
     }
 
     /// Nothing is written over a file that could not be read, except a user's
     /// turning receipt on, which replaces it with a new list.
-    private func commit(_ next: File, byUser: Bool, denial: Denial? = nil) -> Bool {
+    private func commit(_ next: File, byUser: Bool) -> Bool {
+        lastCommitSeen = false
         guard !readFailed || byUser else {
             needsAdopt = true
             return false
@@ -364,18 +384,16 @@ final class AgentTrustStore {
         if case .loaded(let disk, let stamp) = Self.readDisk(url), disk == next {
             diskStamp = stamp
             needsAdopt = false
+            lastCommitSeen = true
             pending.removeAll { Self.holds(next, $0) }
-            // A denial the written file does not record is not saved.
-            if let denial, !Self.holds(next, denial) { return false }
         } else {
             needsAdopt = true
-            // A denial counts as saved only once the file is seen to hold it.
-            if let denial {
-                guard case .loaded(let disk, _) = Self.readDisk(url), Self.holds(disk, denial) else { return false }
-            }
         }
         return true
     }
+
+    /// The last write was read back unchanged.
+    private var lastCommitSeen = false
 
     /// Denials made here that the file does not hold yet.
     var hasUnsavedDenials: Bool { !pending.isEmpty }

@@ -142,7 +142,7 @@ import Foundation
         precondition(unlink(retryURL.path) == 0)
         spaceLeft = true
         retrying.adoptDisk()
-        precondition(retrying.changedOnDisk && access(retryURL.path, F_OK) != 0)
+        precondition(retrying.hasUnsavedDenials && access(retryURL.path, F_OK) != 0)
         try AgentTrustStore.writePrivately(beforeGone, retryURL)
         retrying.adoptDisk()
         precondition(!retrying.changedOnDisk && AgentTrustStore(url: retryURL).receiptChoice == .off)
@@ -178,6 +178,26 @@ import Foundation
         try AgentTrustStore.writePrivately(withRow2, rowURL)
         rows.adoptDisk()
         precondition(rows.clients.first { $0.id == rowApp2.id }?.receiptEnabled == false && !rows.hasUnsavedDenials)
+        // Receipt off and a revocation clicked right after the file vanished are
+        // kept and apply when it is back; nothing is written in its place.
+        precondition(rows.setAutoReceive(true))
+        let rowApp3 = try rows.trust(publicKey: P256.Signing.PrivateKey().publicKey.x963Representation, label: "C",
+                                     host: AgentPairing.registeredHostPrefix + "team.ABCDE12345:com.example.agent-c")
+        let beforeVanish = try Data(contentsOf: rowURL)
+        precondition(unlink(rowURL.path) == 0)
+        rows.adoptDisk()
+        precondition(!rows.setAutoReceive(false) && !rows.forget(keyID: rowApp3.keyID) && access(rowURL.path, F_OK) != 0)
+        try AgentTrustStore.writePrivately(beforeVanish, rowURL)
+        rows.adoptDisk()
+        precondition(!rows.autoReceive && rows.lookup(keyID: rowApp3.keyID, host: rowApp3.host) == .revoked && !rows.hasUnsavedDenials)
+        // An app's off for a row missing from a readable file is kept as well.
+        let rowFile = try JSONDecoder().decode(AgentTrustStore.File.self, from: Data(contentsOf: rowURL))
+        var lacking = rowFile
+        lacking.clients.removeAll { $0.id == rowApp.id }
+        try AgentTrustStore.writePrivately(JSONEncoder().encode(lacking), rowURL)
+        rows.adoptDisk()
+        precondition(rows.setReceiptEnabled(true, for: rowApp2.id))
+        precondition(!rows.setReceiptEnabled(false, for: rowApp.id) && rows.hasUnsavedDenials)
 
         // A denial that could not be saved is applied again on top of the file:
         // with a full revoked list, it is the disk's oldest entry that goes.
