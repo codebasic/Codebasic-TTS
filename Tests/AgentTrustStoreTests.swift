@@ -126,6 +126,21 @@ import Foundation
         precondition(!retrying.changedOnDisk)
         let retryReopened = AgentTrustStore(url: retryURL)
         precondition(!retryReopened.autoReceive && retryReopened.lookup(keyID: retried.keyID, host: hostA) == .revoked)
+        // A later on by the user is not undone by an off that was never saved.
+        precondition(retrying.setAutoReceive(true))
+        spaceLeft = false
+        precondition(!retrying.setAutoReceive(false))
+        spaceLeft = true
+        precondition(retrying.setAutoReceive(true) && retrying.autoReceive && !retrying.changedOnDisk)
+        retrying.adoptDisk()
+        precondition(retrying.autoReceive && AgentTrustStore(url: retryURL).autoReceive)
+        // An unsaved denial while the file is gone goes into a new file.
+        spaceLeft = false
+        precondition(!retrying.setAutoReceive(false))
+        precondition(unlink(retryURL.path) == 0)
+        spaceLeft = true
+        retrying.adoptDisk()
+        precondition(!retrying.changedOnDisk && AgentTrustStore(url: retryURL).receiptChoice == .off)
 
         // A denial that could not be saved is applied again on top of the file:
         // with a full revoked list, it is the disk's oldest entry that goes.

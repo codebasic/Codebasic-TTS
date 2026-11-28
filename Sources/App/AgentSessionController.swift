@@ -696,8 +696,9 @@ import Security
     }
 
     private func turnOnReceive(byUser: Bool, reason: String) -> Bool {
-        guard !locked, startPairing() else { return false }
+        // Recorded before taking the socket over, which reads the file again.
         let wasUnreadable = trust.readFailed
+        guard !locked, startPairing() else { return false }
         adoptIfChanged()
         // Turning receipt on over an unreadable file starts a new, empty list. If
         // this click is what found the file unreadable, show that first and let
@@ -708,6 +709,7 @@ import Security
             return false
         }
         guard setAutoReceive(true, byUser: byUser) else { return false }
+        if byUser { status = "" }
         Log.agent.info("[AGENT-CONN] receipt choice=\(self.receiptChoice.rawValue, privacy: .public) set=on reason=\(reason, privacy: .public)")
         dropIfGone()
         for binding in bindings.values { _ = activateReceive(binding) }

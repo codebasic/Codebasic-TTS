@@ -148,6 +148,8 @@ final class AgentTrustStore {
             needsAdopt = false
             // A first launch that never had a file keeps its in-memory choice.
             if knew { close(failed: false) }
+            // Unsaved denials go into a new file; if that fails too, try again later.
+            if !pending.isEmpty { _ = commit(file, byUser: false) }
             return
         }
         readFailed = false
@@ -209,6 +211,8 @@ final class AgentTrustStore {
         // The tab never overrides the user's off.
         if !byUser, value, receiptChoice == .off { return false }
         let choice: AgentReceiptChoice = byUser ? (value ? .auto : .off) : receiptChoice
+        // The user's later on supersedes an off that was never saved.
+        if value, byUser { pending.removeAll { $0 == .receiptOff } }
         guard file.autoReceive != value || file.receiptChoice != choice || !pending.isEmpty || readFailed else { return true }
         var next = file
         next.autoReceive = value
@@ -257,6 +261,7 @@ final class AgentTrustStore {
             guard !enabled, closedByDisk else { return false }
             return commitDenial(file, .appReceiptOff(id))
         }
+        if enabled { pending.removeAll { $0 == .appReceiptOff(id) } }
         guard file.clients[index].receiptEnabled != enabled || !pending.isEmpty else { return true }
         var next = file
         next.clients[index].receivesDrafts = enabled
@@ -340,7 +345,8 @@ final class AgentTrustStore {
             pending = []
         } else {
             needsAdopt = true
-            if let denial, !pending.contains(denial) { pending.append(denial) }
+            // A denial counts as saved only once the file is seen to hold it.
+            if denial != nil { return false }
         }
         return true
     }
