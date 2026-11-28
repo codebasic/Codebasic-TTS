@@ -87,6 +87,87 @@ final class AppState: ObservableObject {
             && scriptBuiltFrom != (inputText + "\u{1F}" + scriptHint)
     }
 
+    // External workspace is never connected to the legacy generator buffers.
+    /// Received and written drafts are kept in a private database, so the list
+    /// is not limited by memory and survives a restart. Without a usable file the
+    /// list still works for this run.
+    let explanationDrafts = ExplanationDraftWorkspace(
+        store: SQLiteDraftStore(url: TTSRuntime.applicationSupport().appendingPathComponent("drafts.sqlite"))
+            ?? MemoryDraftStore())
+    let agentCatalog = AgentCatalog(url: URL(fileURLWithPath: Secrets.appSupportDir)
+        .appendingPathComponent("agent-instructions-v1.json"))
+    let agentAccess = AgentSessionController()
+    private static let agentPresetURL = URL(fileURLWithPath: Secrets.appSupportDir)
+        .appendingPathComponent("agent-preset-instructions-v1.json")
+    private static let storedPresets = Result { try AgentPresetInstructions.read(at: agentPresetURL) }
+    @Published private(set) var agentPresetInstructions = (try? AppState.storedPresets.get()) ?? [:]
+    /// A damaged override file is not the same as "never customized": the saved text
+    /// is unknown, so built-in instructions are not shared until a save succeeds.
+    @Published private(set) var agentPresetUnreadable: Bool = {
+        if case .failure = AppState.storedPresets { return true }
+        return false
+    }()
+
+    func saveAgentPresetInstruction(_ selector: String, expected: UUID, text: String) throws {
+        guard LocalInstructionProfile.Name(rawValue: selector) != nil,
+              agentSnapshot(selector)?.generation == expected else { throw AgentCatalog.Failure.conflict }
+        let saved = try AgentPresetInstructions.write(text, for: selector,
+                                                       expectedOverride: agentPresetInstructions[selector],
+                                                       at: Self.agentPresetURL)
+        agentPresetInstructions = saved
+        agentPresetUnreadable = false
+        invalidatePreset(selector)
+    }
+
+    private var presetSnapshots: [String: AgentInstructionSnapshot] = [:]
+    @Published var sharedInstructionProfile: LocalInstructionProfile.Name?
+
+    func agentSnapshot(_ selector: String) -> AgentInstructionSnapshot? {
+        if let builtin = LocalInstructionProfile.Name(rawValue: selector) {
+            guard !agentPresetUnreadable else { return nil }
+            let text = agentPresetInstructions[selector] ?? instructionText(builtin)
+            if let old = presetSnapshots[selector], AgentBytes.same(old.text, text) { return old }
+            let snapshot = AgentInstructionSnapshot(selector: selector, generation: UUID(), text: text)
+            presetSnapshots[selector] = snapshot
+            return snapshot
+        }
+        guard let stored = agentCatalog.record(selector) else { return nil }
+        return AgentInstructionSnapshot(selector: selector, generation: stored.generation, text: stored.body)
+    }
+
+    func invalidatePreset(_ selector: String) {
+        presetSnapshots.removeValue(forKey: selector)
+        agentAccess.invalidate(selector, deleted: false)
+    }
+
+    func instructionSnapshot(_ name: LocalInstructionProfile.Name) -> LocalInstructionProfile? {
+        LocalInstructionProfile(name: name, text: instructionText(name))
+    }
+
+    private func instructionText(_ name: LocalInstructionProfile.Name) -> String {
+        let text: String
+        switch name {
+        case .explain:
+            text = CodeExplanation.effectiveInstruction(explainPrompt)
+        case .continue:
+            text = CodeExplanation.effectiveInstruction(explainPrompt) + "\n\n" + CodeExplanation.continueInstruction
+        case .normalize:
+            text = normalizePrompt.isEmpty ? TextNormalizer.defaultInstruction : normalizePrompt
+        }
+        return text
+    }
+
+    /// The external agent has already done the text work. Only the current
+    /// voice engine may be used, and only on this explicit editor action.
+    func playExplanationDraft(displayOnly: Bool = false, expectedDocumentID: String? = nil) {
+        guard !TTSRuntime.isPreview, !isBusy, !explaining, !normalizing,
+              let input = explanationDrafts.playback(displayOnly: displayOnly, expectedDocumentID: expectedDocumentID),
+              AgentBytes.safeForSpeech(input.speech) else { return }
+        playbackMode = .explain
+        synthesize(input.speech, displayText: input.display, preserveLiteral: true)
+        phase = .synthesizing
+    }
+
     // Commentary (코드 → 해설). Shares the endpoint pool above, but the explain
     // model is SEPARATE from the script model — they can differ.
     @Published var codeText = ""                 // source code (해설 panel, top)
@@ -94,11 +175,8 @@ final class AppState: ObservableObject {
     @Published var explaining = false
     @Published var explainPrompt = CodeExplanation.defaultInstruction
     @Published var explainHint = ""              // 해설 단계 (코드→해설) 추가 지시
-    @Published var explainAutoPlay = true        // 단축키/Services 해설: 생성 직후 바로 재생(끄면 검토 후 수동 재생)
+    @Published var explainAutoPlay = true        // legacy setting retained for older versions
 
-    /// Set by AppDelegate: bring the management window forward so a review-only
-    /// 해설 (explainAutoPlay == false) is visible to read/check before playing.
-    var onRequestReview: (() -> Void)?
     @Published var explainTemperature: Double = 0.4          // 해설 LLM 생성 매개변수
     @Published var scriptTemperature: Double = 0.2           // 대본 LLM 생성 매개변수
     /// 역할별 reasoning(thinking) 수준 — 공급자별 파라미터로 변환해 요청에 실린다
@@ -118,6 +196,8 @@ final class AppState: ObservableObject {
         !lastSegment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     @Published var selectedTab = 0               // RootView TabView selection
+    /// The management window is on screen (not closed, minimized, hidden or covered).
+    @Published var mainWindowVisible = false
 
     // Per-role endpoint reference + model memory. A role points at an endpoint
     // (id) and remembers the model last picked for it; an unset role model
@@ -485,23 +565,14 @@ final class AppState: ObservableObject {
     /// `displayText` is the human-readable source to show as the subtitle (원문 for
     /// TTS, 해설 prose for commentary) while `text` is what's actually synthesized
     /// (the 대본). When omitted, the subtitle is the spoken text.
-    func synthesize(_ text: String, displayText: String? = nil) {
-        // cleanInput both sides: collapse the stray line breaks a web selection or
-        // an LLM 대본 carries (esp. math/markdown), so paragraph chunking is by
-        // blank lines — otherwise the spoken and display chunk counts diverge and
-        // the subtitle falls back to the 대본.
-        let t = TextSplitter.cleanInput(text)
-        guard !t.isEmpty else { return }
-        let chunks = TextSplitter.paragraphs(t, maxChars: maxChunkChars)
-        guard !chunks.isEmpty else { return }
-
+    func synthesize(_ text: String, displayText: String? = nil, preserveLiteral: Bool = false) {
+        guard let input = TextSplitter.synthesisInput(text, displayText: displayText, preserveLiteral: preserveLiteral,
+                                                     maxChars: maxChunkChars) else { return }
+        let chunks = input.chunks
         cancelActiveWork()                       // supersede any prior command (LLM/synthesis/playback)
-        currentText = t                          // overlay label (the spoken text); do NOT touch inputText
-        spokenChunks = chunks                    // spoken 대본 chunks (drive crawlFraction)
-        // Subtitle is the human-readable source, decoupled from the audio chunking
-        // — so it's always the 원본/해설, never the 대본, regardless of how the LLM
-        // reformatted paragraphs (web-selected math, etc.).
-        subtitleText = TextSplitter.cleanInput(displayText ?? t)
+        currentText = input.text                 // overlay label; do not touch inputText
+        spokenChunks = chunks
+        subtitleText = input.displayText         // human-readable source, not necessarily the spoken script
         chunkSentenceTimes = Array(repeating: [], count: chunks.count)
         telemetry.reset()
         player.start(expected: chunks.count)
@@ -547,6 +618,7 @@ final class AppState: ObservableObject {
                                 try Task.checkCancellation(); data.append(c)
                             }
                         }
+                        try Task.checkCancellation() // provider may finish without yielding or after cancel
                         MemoryDiagnostics.sample("audio.ready", details: "audioBytes=\(data.count) timingValues=\(times.count)")
                         self.chunkSentenceTimes[ci] = times
                         if self.useCache {
@@ -570,8 +642,10 @@ final class AppState: ObservableObject {
                 }
                 self.historyRevision += 1
             } catch is CancellationError {
-                self.finish()
+                if !Task.isCancelled { self.finish() }
             } catch {
+                // A superseded task must not tear down a newer run or overwrite its status.
+                guard !Task.isCancelled else { return }
                 // Tear playback down like finish() (stop the timer + player) but keep
                 // the error message. Without stopTimer() a mid-playback synthesis
                 // error left the 10 Hz timer running forever, growing memory at idle.
@@ -1094,10 +1168,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Services entry ("코드 해설"): stream the explanation of the selected code,
-    /// then read the 해설 directly (음성 대본 is an opt-in panel step, not used in
-    /// the one-shot). Code is fed RAW; a failed/cancelled explanation never falls
-    /// through to speaking the source. Runs under `explainTask` so 중지 cancels it.
     /// Build the speech 대본 for already-readable prose (e.g. a 해설): when 대본
     /// 정규화 is enabled, normalize it for TTS (spell numbers/symbols); else read
     /// the prose as-is. Cached by content. On cancel/error, falls back to `text`.
@@ -1123,35 +1193,6 @@ final class AppState: ObservableObject {
         let final = out.isEmpty ? text : out
         normCache.put(key: nk, script: final)
         return final
-    }
-
-    func explainAndSpeak(_ code: String) {
-        cancelActiveWork()
-        playbackMode = .explain
-        codeText = code             // raw — no cleanInput
-        explanationText = ""
-        phase = .synthesizing
-        statusText = "해설 생성 중…"
-        explainTask = Task { [weak self] in
-            let activityID = MemoryDiagnostics.begin("AppState.explainAndPlay")
-            defer { MemoryDiagnostics.end(activityID) }
-            guard let self else { return }
-            guard let explanation = await self.runExplain(force: false), !Task.isCancelled else {
-                self.phase = .idle
-                if self.statusText.isEmpty { self.statusText = "해설 생성 실패" }
-                return                  // do NOT speak raw code
-            }
-            guard self.explainAutoPlay else {       // 검토 모드: 생성만 하고 창을 띄워 보여줌
-                self.phase = .idle
-                self.statusText = "해설 생성 완료 — 검토 후 ‘전체 재생’"
-                self.onRequestReview?()
-                return
-            }
-            let reading = TextSplitter.cleanInput(explanation)   // 자막: 읽기 좋은 해설
-            let tts = await self.ttsScript(for: reading)         // 음성: 내부 대본(정규화 토글 따름)
-            guard !Task.isCancelled else { return }
-            self.synthesize(tts, displayText: reading)
-        }
     }
 
     // MARK: - Script (TTS-friendly text)
@@ -1519,7 +1560,7 @@ final class AppState: ObservableObject {
         if normalizePrompt != TextNormalizer.defaultInstruction {
             dict["normalizePrompt"] = normalizePrompt
         }
-        if explainPrompt != CodeExplanation.defaultInstruction {
+        if !explainPrompt.utf8.elementsEqual(CodeExplanation.defaultInstruction.utf8) {
             dict["explainPrompt"] = explainPrompt
         }
         if let d = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) {
