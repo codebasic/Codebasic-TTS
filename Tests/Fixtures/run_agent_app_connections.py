@@ -295,11 +295,15 @@ def verify(root, hosts):
         expect_status(a, "revoked")
         assert a.send("after-revoke", "철회 뒤 차단되는 원고")["outcome"] == "rejected"
         a.close()
+        # A new session of the revoked app asks the user again (#33 manual check 6/7).
         a = connect("A")
-        expect_status(a, "revoked")
+        expect_status(a, "approval_required")
+        request_again, = requests(server)
         expect_status(b, "receiving_only")
         assert b.send("after-other-revoke", "다른 앱 철회 뒤의 B 원고")["status"] == "accepted"
-        check("master off survives restart; revocation clears A's pending approvals and blocks its old key")
+        approve(server, a, request_again)
+        check("master off survives restart; revocation clears A's pending approvals and blocks its live helper; "
+              "a new A session asks again")
 
         other = connect("B", helper="other-helper")
         expect_status(other, "app_unavailable")

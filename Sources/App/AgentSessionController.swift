@@ -371,7 +371,8 @@ import Security
         if blockedPeers.contains(peer) { return ["status": "revoked"] }
         guard let keyID = AgentPairingProof.keyID(publicKey) else { return ["status": "invalid"] }
         let host = persistent ? AgentPeerSigning.registeredHost(pid: peer.pid) : nil
-        if trust.lookup(keyID: keyID, host: host ?? "") == .revoked { return ["status": "revoked"] }
+        // A revoked key gets a challenge like an unknown one: a new helper
+        // process may ask the user again (the revoked live helper stays blocked).
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return ["status": "unavailable"] }
         let nonce = Data(bytes).base64EncodedString()
@@ -400,7 +401,6 @@ import Security
         let lookup = trust.lookup(keyID: claim.keyID, host: claim.host ?? "")
         let outcome: [String: String]
         switch lookup {
-        case .revoked: outcome = ["status": "revoked"]
         case .trusted(let record) where claim.host != nil:
             if !autoReceive || !record.receiptEnabled { outcome = ["status": "disabled"] }
             else if bindings[record.id] != nil { outcome = ["status": "other_agent"] }
@@ -483,8 +483,7 @@ import Security
         removeApproval(id)
         let claim = request.claim
         guard ContinuousClock.now < request.deadline, Self.sameHost(as: claim),
-              !blockedPeers.contains(claim.peer), binding(for: claim.peer) == nil,
-              trust.lookup(keyID: claim.keyID, host: claim.host ?? "") != .revoked else { return false }
+              !blockedPeers.contains(claim.peer), binding(for: claim.peer) == nil else { return false }
         var client = UUID()
         if let host = claim.host {
             switch trust.lookup(keyID: claim.keyID, host: host) {
