@@ -304,21 +304,29 @@ def main(real_idle):
             assert server.snapshot()["trusted"] == [slot_a]
             ok("lost or replaced client key: blocked until a new approval, which supersedes the old record")
 
-            # forget <id> revokes the app's key (#13): a late request and a restart with the
-            # same key are refused for good; only a key reset and a new approval connect again.
+            # forget <id> revokes the app's key (#13): a late request is refused and that
+            # helper stays revoked. A new session with the same key asks the user again and
+            # connects only after a new approval (#33 manual check 6/7).
             assert server("forget " + client_id()) == "ok"
             late = a.send("late", "잊은 뒤 늦은 요청")
             assert late["outcome"] == "rejected" and server.documents() == []
             assert a.status() == "revoked" and server.snapshot()["trusted"] == []
-            a.close()
+            revoked_helper = a
             a = client()
-            assert a.status() == "revoked" and not server.snapshot()["paired"]
-            a.close()
-            assert forget_key(slot_a) == 0
-            a = client()
-            assert a.status() == "approval_required"
+            assert a.status() == "approval_required" and not server.snapshot()["paired"]
+            assert server.snapshot()["trusted"] == []
             assert fs.approve(server, a) == "receiving_only"; clicks += 1
-            ok("forget: late request and restart are refused; only a new approval with a new key connects again")
+            assert server.snapshot()["trusted"] == [slot_a]
+            # The revoked helper stays revoked, also once its key is approved again and
+            # after the app restarts, and raises no request.
+            assert revoked_helper.status() == "revoked"
+            server.end()
+            server = app()
+            assert revoked_helper.status() == "revoked" and a.status() == "receiving_only"
+            assert json.loads(server("requests")) == []
+            revoked_helper.close()
+            ok("forget: late request refused, that helper stays revoked across re-approval and app restart; "
+               "a new session asks again and connects after approval")
 
             # disconnect <id> is this app's receipt off (#13): it keeps the approval and stays
             # off across client and app restarts; resume turns it back on with no new pairing.

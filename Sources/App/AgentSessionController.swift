@@ -371,7 +371,8 @@ import Security
         if blockedPeers.contains(peer) { return ["status": "revoked"] }
         guard let keyID = AgentPairingProof.keyID(publicKey) else { return ["status": "invalid"] }
         let host = persistent ? AgentPeerSigning.registeredHost(pid: peer.pid) : nil
-        if trust.lookup(keyID: keyID, host: host ?? "") == .revoked { return ["status": "revoked"] }
+        // A revoked key gets a challenge like an unknown one: a new helper
+        // process may ask the user again (the revoked live helper stays blocked).
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return ["status": "unavailable"] }
         let nonce = Data(bytes).base64EncodedString()
@@ -400,7 +401,6 @@ import Security
         let lookup = trust.lookup(keyID: claim.keyID, host: claim.host ?? "")
         let outcome: [String: String]
         switch lookup {
-        case .revoked: outcome = ["status": "revoked"]
         case .trusted(let record) where claim.host != nil:
             if !autoReceive || !record.receiptEnabled { outcome = ["status": "disabled"] }
             else if bindings[record.id] != nil { outcome = ["status": "other_agent"] }
@@ -483,8 +483,7 @@ import Security
         removeApproval(id)
         let claim = request.claim
         guard ContinuousClock.now < request.deadline, Self.sameHost(as: claim),
-              !blockedPeers.contains(claim.peer), binding(for: claim.peer) == nil,
-              trust.lookup(keyID: claim.keyID, host: claim.host ?? "") != .revoked else { return false }
+              !blockedPeers.contains(claim.peer), binding(for: claim.peer) == nil else { return false }
         var client = UUID()
         if let host = claim.host {
             switch trust.lookup(keyID: claim.keyID, host: host) {
@@ -820,8 +819,16 @@ import Security
     private func adoptStoreAfterTakeover() {
         let wasFailed = trust.readFailed
         let priorKeys = Dictionary(trust.clients.map { ($0.id, $0.keyID) }, uniquingKeysWith: { first, _ in first })
+        let priorRevoked = Set(trust.file.revoked)
         // Only the socket holder writes the file; another instance only reads it.
         trust.adoptDisk(writeBack: pairingSocket != nil)
+        // A request raised before its key was revoked elsewhere cannot lift that
+        // revocation; a new session of the app asks again (#43).
+        let newlyRevoked = Set(trust.file.revoked).subtracting(priorRevoked)
+        if !newlyRevoked.isEmpty {
+            for request in approvalRequests where newlyRevoked.contains(request.claim.keyID) { removeApproval(request.id) }
+            challenges.removeAll { newlyRevoked.contains($0.keyID) }
+        }
         // A remembered instruction choice belongs to the key that was approved
         // when it was made; a removed or replaced key does not inherit it.
         let keys = Dictionary(trust.clients.map { ($0.id, $0.keyID) }, uniquingKeysWith: { first, _ in first })

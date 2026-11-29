@@ -177,7 +177,7 @@ final class AgentTrustStore {
         lastGood = loaded
         savedRevoked.formUnion(loaded.revoked)
         needsAdopt = false
-        // Revocations are never undone (a revoked key cannot be approved again),
+        // Revocations are undone only by the user's new approval of that key,
         // so every revocation this run knows is kept, also over a restored older
         // copy that predates it. Receipt choices are not merged this way: the user
         // may have turned receipt back on through another instance in between.
@@ -330,10 +330,12 @@ final class AgentTrustStore {
 
     /// Explicit approval can renew or rotate the credential for one registered
     /// host. Other hosts keep their records even when the labels match.
+    /// A revoked key can be approved again only by the user's new approval
+    /// (#33 manual check 6/7): the approval lifts its revocation.
     func trust(publicKey: Data, label: String, host: String) throws -> AgentTrustedClient {
         guard let keyID = AgentPairingProof.keyID(publicKey) else { throw Failure.invalid }
-        guard !file.revoked.contains(keyID) else { throw Failure.revoked }
         var next = file
+        next.revoked.removeAll { $0 == keyID }
         let time = now()
         let client: AgentTrustedClient
         var replaced: String?
@@ -357,7 +359,12 @@ final class AgentTrustStore {
             next.clients.append(client)
         }
         if let replaced, !pending.contains(.revoke(replaced)) { pending.append(.revoke(replaced)) }
+        // An unsaved revocation of this key must not undo the new approval later.
+        let hadPendingRevoke = pending.contains(.revoke(keyID))
+        pending.removeAll { $0 == .revoke(keyID) }
         guard grant(next, byUser: false) else {
+            // Not approved: the key stays revoked as before.
+            if hadPendingRevoke, !pending.contains(.revoke(keyID)) { pending.append(.revoke(keyID)) }
             // The new key is not approved, but the replaced one stays revoked.
             if let replaced {
                 Self.apply(.revoke(replaced), to: &file)
@@ -397,9 +404,9 @@ final class AgentTrustStore {
         _ = commit(next, byUser: false, denial: false)
     }
 
-    /// Forgetting tombstones the key, so the same credential cannot come back
-    /// even inside a later approval window. Fails closed in memory if the disk
-    /// write fails.
+    /// Forgetting revokes the key: it is refused until the user approves a new
+    /// request from it, and a restored older copy does not bring it back. Fails
+    /// closed in memory if the disk write fails.
     @discardableResult
     func forget(_ id: UUID) -> Bool {
         guard let client = file.clients.first(where: { $0.id == id }) else { return false }

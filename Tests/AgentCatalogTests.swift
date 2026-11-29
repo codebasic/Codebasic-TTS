@@ -441,10 +441,15 @@ enum CodeExplanation { static let noChange = "변경 없음" }
         precondition(store.forget(renewed.id))
         store = open()
         precondition(store.lookup(keyID: keyID, host: "h") == .revoked && store.clients.count == AgentTrustStore.maxClients - 1)
-        do {
-            _ = try store.trust(publicKey: publicKey, label: "claude", host: "h")
-            preconditionFailure("a forgotten key must not be approved again")
-        } catch AgentTrustStore.Failure.revoked {}
+        // The user's new approval of a forgotten key lifts its revocation (#33 manual
+        // check 6/7), also after a restart; forgetting it again revokes it again.
+        let reapproved = try store.trust(publicKey: publicKey, label: "claude", host: "h")
+        precondition(store.lookup(keyID: keyID, host: "h") == .trusted(reapproved) && !store.file.revoked.contains(keyID))
+        store = open()
+        precondition(store.lookup(keyID: keyID, host: "h") == .trusted(reapproved))
+        precondition(store.forget(reapproved.id))
+        store = open()
+        precondition(store.lookup(keyID: keyID, host: "h") == .revoked)
 
         let retryURL = directory.appendingPathComponent("agent-denial.json")
         var writesFail = false
@@ -464,6 +469,22 @@ enum CodeExplanation { static let noChange = "변경 없음" }
         precondition(retry.setReceiptEnabled(false, for: rotated.id))
         let restarted = AgentTrustStore(url: retryURL)
         precondition(!restarted.autoReceive && restarted.clients.count == 1 && !restarted.clients[0].receiptEnabled)
+        // A revocation not saved yet does not undo a later approval of the same key,
+        // and a failed approval leaves it revoked and pending.
+        writesFail = true
+        precondition(!retry.forget(rotated.id) && retry.hasUnsavedDenials)
+        let otherKey = other.publicKey.x963Representation
+        let otherID = AgentPairingProof.keyID(otherKey)!
+        do {
+            _ = try retry.trust(publicKey: otherKey, label: "same", host: registeredHost)
+            preconditionFailure("an approval that cannot be saved must fail")
+        } catch AgentTrustStore.Failure.unwritable {}
+        precondition(retry.lookup(keyID: otherID, host: registeredHost) == .revoked && retry.hasUnsavedDenials)
+        writesFail = false
+        let back = try retry.trust(publicKey: otherKey, label: "same", host: registeredHost)
+        retry.adoptDisk()
+        precondition(retry.lookup(keyID: otherID, host: registeredHost) == .trusted(back) && !retry.hasUnsavedDenials)
+        precondition(AgentTrustStore(url: retryURL).lookup(keyID: otherID, host: registeredHost) == .trusted(back))
 
         // Anything but our own private, intact file is no trust at all.
         precondition(chmod(url.path, 0o644) == 0 && open().clients.isEmpty && !open().autoReceive)

@@ -184,8 +184,8 @@ import Security
             clientOverride = AgentPairing.clientName(arguments[flag + 1])
         }
         if arguments.contains("--forget-key") {
-            // Explicit reset from the same registered host. A revoked credential
-            // stays revoked until the host requests a reset and the user approves again.
+            // Explicit reset from the same registered host. Not needed after a
+            // revocation: a new session of the host asks the user again.
             guard let registeredHost else { exit(1) }
             exit(ClientKey.delete(host: registeredHost) ? 0 : 1)
         }
@@ -421,7 +421,7 @@ import Security
         ("unproven", "The selected instruction changed or was not read by this helper. Read it again with \(reader), then resend with the returned profile and revision."),
         ("approval_required", "Ask the user to approve this pending connection in the app. Do not retry in a loop."),
         ("disabled", "Draft receipt is off for this app or globally. Ask the user to turn it on."),
-        ("revoked", "This app's approval was revoked. It requires a credential reset and new approval."),
+        ("revoked", "The user revoked this app's approval for this session. Stop. A new agent session asks the user for approval again."),
         ("locked", "The Mac is locked. Retry after the user unlocks it."),
         ("too_large", "A field is over its limit. Nothing was opened or shortened. Shorten it, or split the body into separate drafts with their own keys."),
         ("invalid", "A field is missing, misnamed or malformed. Fix the arguments; resending unchanged will not help."),
@@ -476,6 +476,18 @@ import Security
     /// it yet, proves which client it is. Never needs the user unless the app
     /// answers that an approval is required.
     static func pairingStatus() -> String {
+        // Once the user revoked this app, this helper process stays revoked, also
+        // after the app restarts; a new session asks for approval again (#43).
+        if revokedHere { return "revoked" }
+        let status = queryPairingStatus()
+        if status == "revoked" { revokedHere = true }
+        return status
+    }
+
+    /// Set by the app's first "revoked" answer to this process.
+    static var revokedHere = false
+
+    private static func queryPairingStatus() -> String {
         guard pin != nil else { return "signing_required" }
         slot = nil
         let schema = AgentPairing.schema
@@ -517,7 +529,7 @@ import Security
         case "approval_required": return "Ask the user to approve this specific pending connection in \(TTSRuntime.displayName) → Agent (에이전트), then check again."
         case "disabled": return "Draft receipt is off globally or for this agent app. Ask the user to enable it in \(TTSRuntime.displayName) → Agent (에이전트)."
         case "locked": return "The Mac's screen is locked, so nothing is received. Retry after the user unlocks it; no new approval is needed."
-        case "revoked": return "The user removed this client in \(TTSRuntime.displayName). An explicit host credential reset and a new approval are required for this registered agent."
+        case "revoked": return "The user revoked this app's approval in \(TTSRuntime.displayName). This session stays disconnected; start a new agent session to ask the user for approval again."
         case "upgrade_required": return "The running app and this helper are different versions. Use the helper bundled with the running app."
         case "reading_only": return "Connected. One instruction revision is approved. Draft receipt is off."
         case "receiving_only": return "Connected. Send with submit_tts_draft; there is no selected instruction."
