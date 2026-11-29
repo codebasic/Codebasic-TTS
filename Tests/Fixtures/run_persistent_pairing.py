@@ -311,13 +311,22 @@ def main(real_idle):
             late = a.send("late", "잊은 뒤 늦은 요청")
             assert late["outcome"] == "rejected" and server.documents() == []
             assert a.status() == "revoked" and server.snapshot()["trusted"] == []
-            a.close()
+            revoked_helper = a
             a = client()
             assert a.status() == "approval_required" and not server.snapshot()["paired"]
             assert server.snapshot()["trusted"] == []
             assert fs.approve(server, a) == "receiving_only"; clicks += 1
             assert server.snapshot()["trusted"] == [slot_a]
-            ok("forget: late request refused, that helper stays revoked; a new session asks again and connects after approval")
+            # The revoked helper stays revoked, also once its key is approved again and
+            # after the app restarts, and raises no request.
+            assert revoked_helper.status() == "revoked"
+            server.end()
+            server = app()
+            assert revoked_helper.status() == "revoked" and a.status() == "receiving_only"
+            assert json.loads(server("requests")) == []
+            revoked_helper.close()
+            ok("forget: late request refused, that helper stays revoked across re-approval and app restart; "
+               "a new session asks again and connects after approval")
 
             # disconnect <id> is this app's receipt off (#13): it keeps the approval and stays
             # off across client and app restarts; resume turns it back on with no new pairing.

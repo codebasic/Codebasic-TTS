@@ -476,6 +476,18 @@ import Security
     /// it yet, proves which client it is. Never needs the user unless the app
     /// answers that an approval is required.
     static func pairingStatus() -> String {
+        // Once the user revoked this app, this helper process stays revoked, also
+        // after the app restarts; a new session asks for approval again (#43).
+        if revokedHere { return "revoked" }
+        let status = queryPairingStatus()
+        if status == "revoked" { revokedHere = true }
+        return status
+    }
+
+    /// Set by the app's first "revoked" answer to this process.
+    static var revokedHere = false
+
+    private static func queryPairingStatus() -> String {
         guard pin != nil else { return "signing_required" }
         slot = nil
         let schema = AgentPairing.schema

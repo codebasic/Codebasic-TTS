@@ -602,7 +602,7 @@ struct ExplainWorkspace: View {
         switch client {
         case "Codex": return "config.toml에 붙여넣으세요."
         case "JSON":
-            return "클라이언트 설정 파일의 mcpServers에 이 항목을 합쳐 넣고 그 앱을 완전히 종료한 뒤 다시 여세요. Claude 데스크톱 앱은 설정 › 개발자 › 구성 편집으로 claude_desktop_config.json을 엽니다."
+            return "설정 파일이 비어 있으면 그대로 붙여넣고, 이미 mcpServers가 있으면 그 안에 이 서버 항목 한 줄만 추가한 뒤 그 앱을 완전히 종료하고 다시 여세요. Claude 데스크톱 앱은 설정 › 개발자 › 구성 편집으로 claude_desktop_config.json을 엽니다."
         default: return "터미널에 붙여넣고 실행하세요."
         }
     }

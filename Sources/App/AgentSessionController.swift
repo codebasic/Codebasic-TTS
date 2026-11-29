@@ -819,8 +819,16 @@ import Security
     private func adoptStoreAfterTakeover() {
         let wasFailed = trust.readFailed
         let priorKeys = Dictionary(trust.clients.map { ($0.id, $0.keyID) }, uniquingKeysWith: { first, _ in first })
+        let priorRevoked = Set(trust.file.revoked)
         // Only the socket holder writes the file; another instance only reads it.
         trust.adoptDisk(writeBack: pairingSocket != nil)
+        // A request raised before its key was revoked elsewhere cannot lift that
+        // revocation; a new session of the app asks again (#43).
+        let newlyRevoked = Set(trust.file.revoked).subtracting(priorRevoked)
+        if !newlyRevoked.isEmpty {
+            for request in approvalRequests where newlyRevoked.contains(request.claim.keyID) { removeApproval(request.id) }
+            challenges.removeAll { newlyRevoked.contains($0.keyID) }
+        }
         // A remembered instruction choice belongs to the key that was approved
         // when it was made; a removed or replaced key does not inherit it.
         let keys = Dictionary(trust.clients.map { ($0.id, $0.keyID) }, uniquingKeysWith: { first, _ in first })

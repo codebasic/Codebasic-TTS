@@ -336,9 +336,6 @@ final class AgentTrustStore {
         guard let keyID = AgentPairingProof.keyID(publicKey) else { throw Failure.invalid }
         var next = file
         next.revoked.removeAll { $0 == keyID }
-        // An unsaved revocation of this key must not undo the new approval later.
-        let hadPendingRevoke = pending.contains(.revoke(keyID))
-        pending.removeAll { $0 == .revoke(keyID) }
         let time = now()
         let client: AgentTrustedClient
         var replaced: String?
@@ -362,6 +359,9 @@ final class AgentTrustStore {
             next.clients.append(client)
         }
         if let replaced, !pending.contains(.revoke(replaced)) { pending.append(.revoke(replaced)) }
+        // An unsaved revocation of this key must not undo the new approval later.
+        let hadPendingRevoke = pending.contains(.revoke(keyID))
+        pending.removeAll { $0 == .revoke(keyID) }
         guard grant(next, byUser: false) else {
             // Not approved: the key stays revoked as before.
             if hadPendingRevoke, !pending.contains(.revoke(keyID)) { pending.append(.revoke(keyID)) }
