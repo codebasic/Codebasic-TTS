@@ -13,6 +13,11 @@ import Foundation
         precondition(AgentMCPConfiguration(command: "/invalid\0path", bundleID: productionID) == nil)
         precondition(config.codexTOML.contains("O'Brian"))
         precondition(config.claudeCodeCommand!.contains("O'\\''Brian"))
+        // The desktop entry is JSON that parses back to the exact path (#43).
+        let desktop = try JSONSerialization.jsonObject(with: Data(config.claudeDesktopJSON!.utf8)) as! [String: Any]
+        let servers = desktop["mcpServers"] as! [String: Any]
+        let entry = servers["codebasic_tts_agent"] as! [String: Any]
+        precondition(servers.count == 1 && entry["command"] as? String == path && (entry["args"] as? [String]) == [])
         precondition(AgentMCPConfiguration.bundled(in: .main) == nil)
 
         let tested: AgentMCPConfiguration

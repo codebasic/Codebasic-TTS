@@ -575,21 +575,35 @@ struct ExplainWorkspace: View {
                                 copyMCP(command, client: "Claude Code")
                             }
                         }
+                        if let desktop = setup.claudeDesktopJSON {
+                            Button("Claude 데스크톱 앱 · claude_desktop_config.json") {
+                                copyMCP(desktop, client: "Claude 데스크톱 앱")
+                            }
+                        }
                     }
                     .accessibilityLabel("MCP 설정 복사")
-                    .accessibilityHint("Codex 또는 Claude Code 설정을 클립보드에 복사합니다.")
+                    .accessibilityHint("Codex, Claude Code 또는 Claude 데스크톱 앱 설정을 클립보드에 복사합니다.")
                     if let copiedMCPClient {
                         Text("\(copiedMCPClient) 설정 복사됨").font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 if let copiedMCPClient {
-                    Text(copiedMCPClient == "Codex" ? "config.toml에 붙여넣으세요." : "터미널에 붙여넣고 실행하세요.")
+                    Text(Self.pasteHint(for: copiedMCPClient))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } else {
                 Text("앱에 실행 가능한 MCP 도우미가 없어 설정을 복사할 수 없습니다.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private static func pasteHint(for client: String) -> String {
+        switch client {
+        case "Codex": return "config.toml에 붙여넣으세요."
+        case "Claude 데스크톱 앱":
+            return "Claude 앱의 설정 › 개발자 › 구성 편집으로 연 claude_desktop_config.json의 mcpServers에 이 항목을 합쳐 넣고, Claude 앱을 완전히 종료한 뒤 다시 여세요."
+        default: return "터미널에 붙여넣고 실행하세요."
         }
     }
 

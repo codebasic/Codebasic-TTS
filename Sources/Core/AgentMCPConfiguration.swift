@@ -47,4 +47,15 @@ struct AgentMCPConfiguration {
         let quoted = "'" + entry.replacingOccurrences(of: "'", with: "'\\''") + "'"
         return "claude mcp add-json \(serverName) \(quoted) --scope user"
     }
+
+    /// The `mcpServers` entry for the Claude desktop app's
+    /// claude_desktop_config.json (#43). Copied only: the user merges it into
+    /// the file through the desktop app's settings and restarts the app.
+    var claudeDesktopJSON: String? {
+        guard let json = try? JSONSerialization.data(
+            withJSONObject: ["mcpServers": [serverName: ["command": command, "args": [String]()]]],
+            options: [.sortedKeys, .withoutEscapingSlashes, .prettyPrinted]),
+              let text = String(data: json, encoding: .utf8) else { return nil }
+        return text + "\n"
+    }
 }
